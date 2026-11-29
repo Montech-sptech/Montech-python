@@ -1,7 +1,29 @@
+
+# Arquivos locais e credenciais
+csvs
+.env
+.env.*
+
+# Arquivos da dashboard financeira
 GerarFinanceiro/financeiroCSVS
 GerarFinanceiro/__pycache__/
 GerarFinanceiro/AGENTS.md
 GerarFinanceiro/dadosDashboard.md
 GerarFinanceiro/diario.md
+
+# CSVs gerados pela captura local
+/bronze
+/silver
+/gold
+
+# Dependências locais da AWS Lambda
+/python/
+
+# Cache Python
 __pycache__/
-.env
+*.pyc
+.pytest_cache/
+
+# Ambientes virtuais
+.venv/
+venv/

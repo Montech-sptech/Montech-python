@@ -158,7 +158,12 @@ def series_for_day(df: pd.DataFrame, aeroporto: int, servidor: str, date_local: 
     df = df.copy()
     # timestamps in UTC epoch ms
     # use astype to get int64 representation safely
-    df['ts_utc_ms'] = (df['TimeStamp'].dt.tz_convert(timezone.utc).astype('int64') // 1_000_000)
+    df['ts_utc_ms'] = (
+    df['TimeStamp']
+    .dt.tz_convert(timezone.utc)
+    .dt.as_unit('ms')
+    .astype('int64')
+)
     df['pos'] = ((df['ts_utc_ms'] - inicio_ms) // passo).astype('Int64')
 
     max_pos = -1

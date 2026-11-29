@@ -130,8 +130,8 @@ def lambda_handler(event, context):
         _s3_put_json(bucket, atual_key, atual)
 
         # processes: try to read processes-silver JSON in same folder as components
-        # derive processes key from silver key by replacing '-components-silver.csv' with '-processos-silver.json'
-        proc_key_guess = key.replace('-components-silver.csv', '-processos-silver.json')
+        # Localiza o JSON de processos correspondente ao CSV de componentes
+        proc_key_guess = key.replace('-components.csv', '-processos.json')
         try:
             resp = s3.get_object(Bucket=bucket, Key=proc_key_guess)
         except Exception:
