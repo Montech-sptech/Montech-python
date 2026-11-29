@@ -1,9 +1,52 @@
 import argparse
 import csv
+import random
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from simular_financeiro import CAMPOS_CSV, montar_linha, nome_arquivo
+
+CAMPOS_CSV = [
+    "timestamp",
+    "idAeroporto",
+    "custo_ec2",
+    "custo_s3",
+    "custo_Ingest",
+    "custo_BronzeToSilver",
+    "custo_SilverToGold",
+]
+
+
+def nome_arquivo(id_aeroporto: int, referencia: datetime) -> str:
+    return f"{id_aeroporto}_{referencia.strftime('%Y-%m')}.csv"
+
+
+def custo_variado(valor_base: float, variacao_percentual: float) -> float:
+    fator = random.uniform(1.0 - variacao_percentual, 1.0 + variacao_percentual)
+    return max(round(valor_base * fator, 6), 0.0)
+
+
+def montar_linha(
+    id_empresa: int,
+    id_aeroporto: int,
+    agora: datetime,
+    variacao_percentual: float,
+) -> dict:
+    _ = id_empresa
+    custo_ec2 = custo_variado(0.0007030, variacao_percentual)
+    custo_s3 = custo_variado(0.0000544, variacao_percentual)
+    custo_ingest = custo_variado(0.0003810, variacao_percentual)
+    custo_bronze_to_silver = custo_variado(0.0003810, variacao_percentual)
+    custo_silver_to_gold = custo_variado(0.0003810, variacao_percentual)
+
+    return {
+        "timestamp": agora.strftime("%Y-%m-%d %H:%M:%S"),
+        "idAeroporto": id_aeroporto,
+        "custo_ec2": f"{custo_ec2:.6f}",
+        "custo_s3": f"{custo_s3:.6f}",
+        "custo_Ingest": f"{custo_ingest:.6f}",
+        "custo_BronzeToSilver": f"{custo_bronze_to_silver:.6f}",
+        "custo_SilverToGold": f"{custo_silver_to_gold:.6f}",
+    }
 
 
 def primeiro_dia_mes(ano: int, mes: int) -> datetime:
@@ -42,7 +85,7 @@ def escrever_periodo(
             )
             writer.writerow(linha)
             total_linhas += 1
-            atual += timedelta(minutes=1)
+            atual += timedelta(hours=6)
 
     return total_linhas
 
@@ -60,7 +103,7 @@ def main() -> None:
         "--variacaoPercentual",
         type=float,
         default=0.05,
-        help="Variacao aleatoria por minuto (0.05 = +-5%%).",
+        help="Variacao aleatoria por registro (0.05 = +-5%%).",
     )
     args = parser.parse_args()
 
@@ -75,7 +118,7 @@ def main() -> None:
 
     for i in range(3):
         inicio_mes = deslocar_mes(mes_inicio, i)
-        arquivo_mes = pasta_saida / nome_arquivo(args.idEmpresa, inicio_mes)
+        arquivo_mes = pasta_saida / nome_arquivo(args.idAeroporto, inicio_mes)
 
         if inicio_mes.year == agora.year and inicio_mes.month == agora.month:
             fim_periodo = agora.replace(second=0, microsecond=0) + timedelta(minutes=1)
