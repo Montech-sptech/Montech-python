@@ -11,6 +11,8 @@ from etl_silver2gold import (
     diagnostico_from_series,
     atual_from_df,
     processos_from_list,
+    # java-alertas: funcao para gerar o JSON consumido pelo serviço Java
+    java_alertas_from_df,
 )
 
 s3 = boto3.client('s3')
@@ -28,6 +30,16 @@ def identificar_destino(chave, prefixo_silver):
         raise ValueError(f'Caminho fora do padrão: {chave}')
     _, empresa, aeroporto, token, data = partes[:5]
     return empresa, aeroporto, token, data
+
+
+def _is_components_key(key: str) -> bool:
+    """Retorna True se a chave S3 parece ser um arquivo de components (CSV).
+
+    Considera components quando a chave terminar com 'components.csv' (case-insensitive).
+    """
+    if not isinstance(key, str):
+        return False
+    return key.lower().endswith('components.csv')
 
 
 def _s3_get_json(bucket, key):
@@ -128,6 +140,16 @@ def lambda_handler(event, context):
         atual = atual_from_df(df)
         atual_key = f"{prefixo_gold}/atual/{empresa}/{aeroporto}/{token}.json"
         _s3_put_json(bucket, atual_key, atual)
+
+        # java-alertas: gera apenas para arquivos de components (não para processos)
+        try:
+            if _is_components_key(key):
+                java_obj = java_alertas_from_df(df, token)
+                java_key = f"{prefixo_gold}/java-alertas/{token}.json"
+                _s3_put_json(bucket, java_key, java_obj)
+        except Exception as e:
+            # registra o erro e continua sem interromper os demais artefatos
+            print(f"Erro ao gerar java-alertas para {token}: {e}")
 
         # processes: try to read processes-silver JSON in same folder as components
         # Localiza o JSON de processos correspondente ao CSV de componentes

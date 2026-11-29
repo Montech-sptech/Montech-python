@@ -334,6 +334,116 @@ def atual_from_df(df: pd.DataFrame) -> dict:
     return out
 
 
+def java_alertas_from_df(df: pd.DataFrame, token: str) -> dict:
+    """Gera o objeto destinado ao serviço Java com os valores do último minuto.
+
+    - Usa a mesma janela do atual_from_df (últimos 60s antes de last_ts).
+    - Para cada coluna presente no silver (exceto metadados e colunas _imputed/_imputed_method)
+      inclui uma chave em 'valores'. Se a coluna existir mas todas as leituras forem NaN,
+      inclui a chave com valor None (null no JSON). Se a coluna não existir, não inclui.
+    - Para contadores brutos (Disco_Read_Bytes, Disco_Write_Bytes, Rede_Bytes_*, Swap_*)
+      não inclui-os; em vez disso, se existirem colunas de taxa *_MB_s, elas aparecem.
+    - A lista 'imputados' contém as chaves cujo respectivo campo '<col>_imputed' teve
+      qualquer ocorrência verdadeira na janela do último minuto.
+    """
+    # garante tz-aware
+    if df['TimeStamp'].dt.tz is None:
+        df = df.copy()
+        df['TimeStamp'] = df['TimeStamp'].dt.tz_localize('America/Sao_Paulo')
+
+    last_ts = df['TimeStamp'].max()
+    ate_ms = int(last_ts.tz_convert(timezone.utc).timestamp() * 1000)
+
+    window_start = last_ts - pd.Timedelta(milliseconds=60000) + pd.Timedelta(seconds=0)
+    window_df = df[df['TimeStamp'] > window_start]
+
+    # valores de metadata a partir da última linha
+    last_row = df.loc[df['TimeStamp'].idxmax()]
+
+    leituras = None
+    if 'original_records' in df.columns:
+        try:
+            leituras = int(last_row.get('original_records'))
+        except Exception:
+            leituras = None
+
+    parcial = False
+    if 'partial_minute' in df.columns:
+        p = last_row.get('partial_minute')
+        if isinstance(p, str):
+            parcial = p.lower() in ('1', 'true', 't', 'yes')
+        else:
+            parcial = bool(p)
+
+    exclude = {'TimeStamp', 'IdAeroporto', 'original_records', 'partial_minute'}
+    valores = {}
+    imputados = []
+
+    # raw counters que não devem aparecer
+    raw_counters = {
+        'Disco_Read_Bytes', 'Disco_Write_Bytes',
+        'Rede_Bytes_Enviados', 'Rede_Bytes_Recebidos',
+        'Swap_In', 'Swap_Out'
+    }
+
+    for col in df.columns:
+        if col in exclude:
+            continue
+        if col.endswith('_imputed') or col.endswith('_imputed_method'):
+            continue
+        if col in raw_counters:
+            continue
+
+        # se a coluna existe no silver, devemos incluir (mesmo que todas vazias)
+        ser_window = None
+        if col in window_df.columns:
+            ser_window = pd.to_numeric(window_df[col], errors='coerce')
+
+        val = None
+        # só calcula média se houver algum valor não-nulo para evitar warnings
+        if ser_window is not None and ser_window.dropna().size > 0:
+            meanv = float(ser_window.dropna().mean())
+            val = round(meanv, 4)
+        else:
+            # tentar último valor não-nulo do dataframe completo
+            try:
+                last_nonnull = df[col].dropna()
+                if not last_nonnull.empty:
+                    v = last_nonnull.iloc[-1]
+                    try:
+                        val = float(v)
+                    except Exception:
+                        val = v
+                else:
+                    val = None
+            except Exception:
+                val = None
+
+        valores[col] = val
+
+        # checa imputado: procura coluna '<col>_imputed' na janela
+        imp_col = f"{col}_imputed"
+        if imp_col in window_df.columns:
+            try:
+                ser_imp = pd.to_numeric(window_df[imp_col], errors='coerce').fillna(0).astype(int)
+                if ser_imp.gt(0).any():
+                    imputados.append(col)
+            except Exception:
+                pass
+
+    out = {
+        'versao': 1,
+        'token': str(token),
+        'ate': ate_ms,
+        'leituras': leituras if leituras is not None else None,
+        'parcial': bool(parcial),
+        'valores': valores,
+        'imputados': imputados,
+    }
+
+    return out
+
+
 def processos_from_list(processes: list) -> dict:
     """Dado uma lista de processos (lista de dicts), retorna o objeto a ser salvo
     em gold/processos com capturadoEm e até 20 processos por CPU desc.

@@ -27,3 +27,5 @@ __pycache__/
 # Ambientes virtuais
 .venv/
 venv/
+
+AGENTS.md
