@@ -1,7 +1,7 @@
-csvs
+GerarFinanceiro/financeiroCSVS
+GerarFinanceiro/__pycache__/
+GerarFinanceiro/AGENTS.md
+GerarFinanceiro/dadosDashboard.md
+GerarFinanceiro/diario.md
+__pycache__/
 .env
-# CSVs gerados pela captura local
-/bronze
-/silver
-/gold
-__pycache__
