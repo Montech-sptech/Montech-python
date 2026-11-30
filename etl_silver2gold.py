@@ -9,6 +9,8 @@ import json
 from datetime import datetime, timezone
 import pandas as pd
 import math
+import pytz
+import numpy as np
 
 
 def silver_to_gold_components(silver_components_path: str) -> dict:
@@ -93,7 +95,6 @@ def _to_epoch_ms_utc(ts: pd.Timestamp) -> int:
     # ts is timezone-aware or naive in local Sao_Paulo; ensure UTC epoch ms
     if ts.tzinfo is None:
         # assume America/Sao_Paulo local naive
-        import pytz
         tz = pytz.timezone('America/Sao_Paulo')
         ts = tz.localize(ts)
     ts_utc = ts.tz_convert(timezone.utc)
@@ -109,7 +110,6 @@ def parse_silver_csv(path: str) -> pd.DataFrame:
         raise ValueError('TimeStamp missing')
     # parse as naive then localize to America/Sao_Paulo
     df['TimeStamp'] = pd.to_datetime(df['TimeStamp'], format="%Y-%m-%d %H:%M:%S", errors='coerce')
-    import pytz
     tz = pytz.timezone('America/Sao_Paulo')
     df['TimeStamp'] = df['TimeStamp'].dt.tz_localize(tz)
     return df
@@ -142,7 +142,6 @@ def series_for_day(df: pd.DataFrame, aeroporto: int, servidor: str, date_local: 
         df['TimeStamp'] = df['TimeStamp'].dt.tz_localize('America/Sao_Paulo')
 
     # day start in local tz
-    import pytz
     tz = pytz.timezone('America/Sao_Paulo')
     day_local = pd.Timestamp(date_local, tz=tz)
     day_start_local = day_local.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -216,7 +215,6 @@ def series_for_day(df: pd.DataFrame, aeroporto: int, servidor: str, date_local: 
 
 def _compute_window_stats(values):
     # values: list of floats (non-empty)
-    import numpy as np
     arr = np.array(values, dtype=float)
     # try numpy.percentile with method compatibility
     try:
@@ -469,7 +467,6 @@ def processos_from_list(processes: list) -> dict:
     if valid_times:
         captured = valid_times[-1]
         if captured.tzinfo is None:
-            import pytz
             captured = captured.tz_localize('America/Sao_Paulo')
         captured_ms = int(captured.tz_convert(timezone.utc).timestamp() * 1000)
     else:
