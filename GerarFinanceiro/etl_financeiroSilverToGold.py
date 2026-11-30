@@ -20,13 +20,6 @@ SERVICOS = {
     "Lambda-SilverToGold",
 }
 
-ORCAMENTO_PADRAO = {
-    "alpha": 1300.0,
-    "beta": 700.0,
-    "gamma": 460.0,
-    "delta": 230.0,
-}
-
 
 def para_float(valor: str | None) -> float:
     try:
@@ -66,65 +59,76 @@ def alinhar_mes_anterior(acumulado_anterior: list[float], tamanho: int) -> list[
 
 
 def carregar_silver() -> tuple[
-    dict[tuple[int, int, int], dict[str, float]],
-    dict[tuple[int, int, int], dict[str, int]],
-    list[tuple[int, int]],
-    dict[tuple[int, int], set[str]],
+    dict[tuple[int, int, int, int], dict[str, float]],
+    dict[tuple[int, int, int, int], int],
+    dict[tuple[int, int, int], int],
+    dict[tuple[int, int], set[tuple[int, int]]],
+    dict[tuple[int, int], dict[str, str]],
 ]:
-    arquivos = sorted(PASTA_SILVER.glob("*/awsCustoDiario_*.csv"))
+    arquivos = sorted(PASTA_SILVER.glob("*/*/awsCustoDiario_*.csv"))
     if not arquivos:
-        return {}, {}, [], {}
+        return {}, {}, {}, {}, {}
 
-    dados_aws: dict[tuple[int, int, int], dict[str, float]] = defaultdict(lambda: defaultdict(float))
-    dados_voos: dict[tuple[int, int, int], dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    meses: set[tuple[int, int]] = set()
-    clientes_por_mes: dict[tuple[int, int], set[str]] = defaultdict(set)
+    aws_por_dia_aeroporto: dict[tuple[int, int, int, int], dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    voos_por_dia_aeroporto: dict[tuple[int, int, int, int], int] = {}
+    voos_totais_dia: dict[tuple[int, int, int], int] = defaultdict(int)
+    aeroportos_por_mes: dict[tuple[int, int], set[tuple[int, int]]] = defaultdict(set)
+    metadados_aeroporto: dict[tuple[int, int], dict[str, str]] = {}
 
     for arquivo in arquivos:
-        client_id = arquivo.parent.name.lower()
         with arquivo.open("r", newline="", encoding="utf-8") as fp:
             leitor = csv.DictReader(fp, delimiter=";")
-            voos_dia_cliente: dict[tuple[int, int, int], int] = {}
-
             for linha in leitor:
                 try:
                     dt = datetime.strptime((linha.get("date") or "").strip(), "%Y-%m-%d")
                 except ValueError:
                     continue
 
+                id_empresa = para_int(linha.get("idEmpresa"))
+                id_aeroporto = para_int(linha.get("idAeroporto"))
+                if id_empresa <= 0 or id_aeroporto <= 0:
+                    continue
+
                 service = (linha.get("service") or "").strip()
                 if service not in SERVICOS:
                     continue
 
+                chave_aeroporto = (id_empresa, id_aeroporto)
                 chave_dia = (dt.year, dt.month, dt.day)
-                meses.add((dt.year, dt.month))
-                clientes_por_mes[(dt.year, dt.month)].add(client_id)
+                chave_dia_aeroporto = (id_empresa, id_aeroporto, dt.year, dt.month, dt.day)
+                chave_mes = (dt.year, dt.month)
 
-                dados_aws[chave_dia][service] += para_float(linha.get("aws_cost_usd"))
+                metadados_aeroporto[chave_aeroporto] = {
+                    "codigoAeroporto": (linha.get("codigoAeroporto") or "").strip(),
+                }
+
+                aws_por_dia_aeroporto[chave_dia_aeroporto][service] += para_float(linha.get("aws_cost_usd"))
 
                 flights = para_int(linha.get("flights"))
-                if chave_dia not in voos_dia_cliente:
-                    voos_dia_cliente[chave_dia] = flights
-                else:
-                    voos_dia_cliente[chave_dia] = max(voos_dia_cliente[chave_dia], flights)
+                if chave_dia_aeroporto not in voos_por_dia_aeroporto:
+                    voos_por_dia_aeroporto[chave_dia_aeroporto] = flights
+                    voos_totais_dia[chave_dia] += flights
 
-            for chave_dia, flights in voos_dia_cliente.items():
-                dados_voos[chave_dia][client_id] = flights
+                aeroportos_por_mes[chave_mes].add(chave_aeroporto)
 
-    return dados_aws, dados_voos, sorted(meses), clientes_por_mes
+    return aws_por_dia_aeroporto, voos_por_dia_aeroporto, voos_totais_dia, aeroportos_por_mes, metadados_aeroporto
 
 
-def construir_json_cliente_mes(
-    client_id: str,
+def construir_json_aeroporto_mes(
+    id_empresa: int,
+    id_aeroporto: int,
     ano: int,
     mes: int,
-    dados_aws: dict[tuple[int, int, int], dict[str, float]],
-    dados_voos: dict[tuple[int, int, int], dict[str, int]],
+    aws_por_dia_aeroporto: dict[tuple[int, int, int, int], dict[str, float]],
+    voos_por_dia_aeroporto: dict[tuple[int, int, int, int], int],
+    voos_totais_dia: dict[tuple[int, int, int], int],
+    metadados_aeroporto: dict[tuple[int, int], dict[str, str]],
     usd_brl: float,
     equipe_brl_mensal: float,
     margem: float,
-    orcamento_mensal: float,
+    orcamento_total_mensal_usd: float,
     primeiro_mes: tuple[int, int],
+    qtd_aeroportos_ativos: int,
 ) -> dict:
     dias_no_mes = calendar.monthrange(ano, mes)[1]
     equipe_dia_usd = (equipe_brl_mensal / usd_brl) / dias_no_mes if usd_brl > 0 else 0.0
@@ -137,33 +141,34 @@ def construir_json_cliente_mes(
     dias_com_dados = []
 
     for dia in range(1, dias_no_mes + 1):
-        chave = (ano, mes, dia)
-        voos_clientes = dados_voos.get(chave, {})
-        voos_total_dia = sum(voos_clientes.values())
-        voos_cliente = voos_clientes.get(client_id, 0)
+        chave_dia_aeroporto = (id_empresa, id_aeroporto, ano, mes, dia)
+        chave_dia = (ano, mes, dia)
 
-        share = (voos_cliente / voos_total_dia) if voos_total_dia > 0 else 0.0
-        if voos_total_dia > 0:
-            dias_com_dados.append(dia)
+        voos_aeroporto = voos_por_dia_aeroporto.get(chave_dia_aeroporto, 0)
+        voos_total_dia = voos_totais_dia.get(chave_dia, 0)
+        share_equipe = (voos_aeroporto / voos_total_dia) if voos_total_dia > 0 else (1.0 / max(qtd_aeroportos_ativos, 1))
 
-        aws_servicos = dados_aws.get(chave, {})
-        aws_ec2 = aws_servicos.get("EC2", 0.0) * share
-        aws_s3 = aws_servicos.get("S3", 0.0) * share
+        aws_servicos = aws_por_dia_aeroporto.get(chave_dia_aeroporto, {})
+        aws_ec2 = aws_servicos.get("EC2", 0.0)
+        aws_s3 = aws_servicos.get("S3", 0.0)
         aws_lambda = (
             aws_servicos.get("Lambda-Captura", 0.0)
             + aws_servicos.get("Lambda-BronzeToSilver", 0.0)
             + aws_servicos.get("Lambda-SilverToGold", 0.0)
-        ) * share
-        aws_total_rateado = aws_ec2 + aws_s3 + aws_lambda
+        )
+        aws_dia = aws_ec2 + aws_s3 + aws_lambda
 
-        gasto_cliente = (aws_total_rateado + (equipe_dia_usd * share)) * (1.0 + margem)
+        gasto_dia = (aws_dia + (equipe_dia_usd * share_equipe)) * (1.0 + margem)
+
+        if aws_dia > 0 or voos_aeroporto > 0:
+            dias_com_dados.append(dia)
 
         comp_ec2 += aws_ec2
         comp_s3 += aws_s3
         comp_lambda += aws_lambda
 
-        gasto_diario.append(gasto_cliente)
-        voos_diarios.append(voos_cliente)
+        gasto_diario.append(gasto_dia)
+        voos_diarios.append(voos_aeroporto)
 
     dias_decorridos = max(dias_com_dados) if dias_com_dados else 0
     mes_fechado = dias_decorridos == dias_no_mes
@@ -172,11 +177,13 @@ def construir_json_cliente_mes(
     gasto_mes = round(sum(gasto_diario[:dias_decorridos]), 2) if dias_decorridos > 0 else 0.0
     voos_mes = sum(voos_diarios[:dias_decorridos]) if dias_decorridos > 0 else 0
     gasto_medio_diario = round((gasto_mes / dias_decorridos), 2) if dias_decorridos > 0 else 0.0
+    projecao_fechamento = gasto_mes if mes_fechado else round(gasto_mes + (gasto_medio_diario * dias_restantes), 2)
 
-    if mes_fechado:
-        projecao_fechamento = gasto_mes
-    else:
-        projecao_fechamento = round(gasto_mes + (gasto_medio_diario * dias_restantes), 2)
+    voos_mes_total = 0
+    for dia in range(1, dias_decorridos + 1):
+        voos_mes_total += voos_totais_dia.get((ano, mes, dia), 0)
+    share_orcamento = (voos_mes / voos_mes_total) if voos_mes_total > 0 else (1.0 / max(qtd_aeroportos_ativos, 1))
+    orcamento_mensal = round(orcamento_total_mensal_usd * share_orcamento, 2)
 
     orcamento_consumido_pct = round((gasto_mes / orcamento_mensal) * 100.0, 1) if orcamento_mensal > 0 else 0.0
     projecao_consumo_pct = round((projecao_fechamento / orcamento_mensal) * 100.0, 1) if orcamento_mensal > 0 else 0.0
@@ -187,14 +194,7 @@ def construir_json_cliente_mes(
     for dia in range(1, dias_decorridos + 1):
         valor = round(gasto_diario[dia - 1], 2)
         acumulado_usd = round(acumulado_usd + valor, 2)
-        serie_diaria.append(
-            {
-                "dia": dia,
-                "gasto_usd": valor,
-                "acumulado_usd": acumulado_usd,
-                "voos": voos_diarios[dia - 1],
-            }
-        )
+        serie_diaria.append({"dia": dia, "gasto_usd": valor, "acumulado_usd": acumulado_usd, "voos": voos_diarios[dia - 1]})
 
     if dias_decorridos > 0:
         dia_mais_caro_idx = max(range(dias_decorridos), key=lambda idx: gasto_diario[idx])
@@ -207,29 +207,30 @@ def construir_json_cliente_mes(
 
     ano_ant, mes_ant = mes_anterior(ano, mes)
     dias_no_mes_anterior = calendar.monthrange(ano_ant, mes_ant)[1]
+    equipe_dia_ant_usd = (equipe_brl_mensal / usd_brl) / dias_no_mes_anterior if usd_brl > 0 else 0.0
 
     gasto_diario_ant = []
     voos_diarios_ant = []
-    equipe_dia_ant_usd = (equipe_brl_mensal / usd_brl) / dias_no_mes_anterior if usd_brl > 0 else 0.0
     for dia in range(1, dias_no_mes_anterior + 1):
-        chave_ant = (ano_ant, mes_ant, dia)
-        voos_clientes_ant = dados_voos.get(chave_ant, {})
-        voos_total_ant = sum(voos_clientes_ant.values())
-        voos_cliente_ant = voos_clientes_ant.get(client_id, 0)
-        share_ant = (voos_cliente_ant / voos_total_ant) if voos_total_ant > 0 else 0.0
+        chave_ant_aeroporto = (id_empresa, id_aeroporto, ano_ant, mes_ant, dia)
+        chave_ant_dia = (ano_ant, mes_ant, dia)
 
-        aws_ant = dados_aws.get(chave_ant, {})
-        aws_ant_rateado = (
+        voos_ant = voos_por_dia_aeroporto.get(chave_ant_aeroporto, 0)
+        voos_total_ant = voos_totais_dia.get(chave_ant_dia, 0)
+        share_equipe_ant = (voos_ant / voos_total_ant) if voos_total_ant > 0 else (1.0 / max(qtd_aeroportos_ativos, 1))
+
+        aws_ant = aws_por_dia_aeroporto.get(chave_ant_aeroporto, {})
+        aws_ant_total = (
             aws_ant.get("EC2", 0.0)
             + aws_ant.get("S3", 0.0)
             + aws_ant.get("Lambda-Captura", 0.0)
             + aws_ant.get("Lambda-BronzeToSilver", 0.0)
             + aws_ant.get("Lambda-SilverToGold", 0.0)
-        ) * share_ant
-        gasto_ant = (aws_ant_rateado + (equipe_dia_ant_usd * share_ant)) * (1.0 + margem)
+        )
+        gasto_ant = (aws_ant_total + (equipe_dia_ant_usd * share_equipe_ant)) * (1.0 + margem)
 
         gasto_diario_ant.append(gasto_ant)
-        voos_diarios_ant.append(voos_cliente_ant)
+        voos_diarios_ant.append(voos_ant)
 
     primeiro_mes_fluxo = (ano, mes) == primeiro_mes
     if primeiro_mes_fluxo:
@@ -248,7 +249,6 @@ def construir_json_cliente_mes(
             if gasto_mes_anterior > 0
             else 0.0
         )
-
         media_diaria_ant = (sum(gasto_diario_ant) / len(gasto_diario_ant)) if gasto_diario_ant else 0.0
         variacao_media_diaria_pct = (
             round(((gasto_medio_diario - media_diaria_ant) / media_diaria_ant) * 100.0, 1)
@@ -268,19 +268,13 @@ def construir_json_cliente_mes(
         mes_anterior_acumulado = alinhar_mes_anterior(acumulado_ant, dias_no_mes)
 
     custo_por_voo = round((gasto_mes / voos_mes), 2) if voos_mes > 0 else 0.0
-
     comp_aws_total = comp_ec2 + comp_lambda + comp_s3
     comp_equipe_margem = round(gasto_mes - comp_aws_total, 2)
+
     composicao = [
         {"categoria": "Servidor da aplicação", "valor_usd": round(comp_ec2, 2)},
-        {
-            "categoria": "Tratamento e processamento dos dados",
-            "valor_usd": round(comp_lambda, 2),
-        },
-        {
-            "categoria": "Armazenamento dos dados coletados",
-            "valor_usd": round(comp_s3, 2),
-        },
+        {"categoria": "Tratamento e processamento dos dados", "valor_usd": round(comp_lambda, 2)},
+        {"categoria": "Armazenamento dos dados coletados", "valor_usd": round(comp_s3, 2)},
         {"categoria": "Equipe e margem", "valor_usd": comp_equipe_margem},
     ]
     for item in composicao:
@@ -294,11 +288,15 @@ def construir_json_cliente_mes(
             valor = round(gasto_mes + (gasto_medio_diario * (dia - dias_decorridos)), 2)
             projecao_serie.append({"dia": dia, "acumulado_usd": valor})
 
+    metadata = metadados_aeroporto.get((id_empresa, id_aeroporto), {"codigoAeroporto": ""})
     data_referencia = f"{ano:04d}-{mes:02d}-{max(dias_decorridos, 1):02d}"
     pct_mes_decorrido = round((dias_decorridos / dias_no_mes) * 100.0, 1) if dias_no_mes > 0 else 0.0
 
     return {
-        "client_id": client_id,
+        "idEmpresa": id_empresa,
+        "idAeroporto": id_aeroporto,
+        "codigoAeroporto": metadata["codigoAeroporto"],
+        "client_id": metadata["codigoAeroporto"],
         "periodo": f"{ano:04d}-{mes:02d}",
         "mes_fechado": mes_fechado,
         "data_referencia": data_referencia,
@@ -306,7 +304,7 @@ def construir_json_cliente_mes(
         "dias_decorridos": dias_decorridos,
         "dias_restantes": dias_restantes,
         "pct_mes_decorrido": pct_mes_decorrido,
-        "orcamento_mensal_usd": round(orcamento_mensal, 2),
+        "orcamento_mensal_usd": orcamento_mensal,
         "gasto_mes_usd": gasto_mes,
         "orcamento_consumido_pct": orcamento_consumido_pct,
         "projecao_fechamento_usd": projecao_fechamento,
@@ -330,43 +328,50 @@ def construir_json_cliente_mes(
     }
 
 
-def processar_todos(
-    usd_brl: float,
-    equipe_brl_mensal: float,
-    margem: float,
-    orcamentos: dict[str, float],
-) -> None:
-    dados_aws, dados_voos, meses, clientes_por_mes = carregar_silver()
-    if not meses:
-        print(f"Nenhum arquivo encontrado em: {PASTA_SILVER}/*/awsCustoDiario_YYYY-MM.csv")
+def processar_todos(usd_brl: float, equipe_brl_mensal: float, margem: float, orcamento_total_mensal_usd: float) -> None:
+    (
+        aws_por_dia_aeroporto,
+        voos_por_dia_aeroporto,
+        voos_totais_dia,
+        aeroportos_por_mes,
+        metadados_aeroporto,
+    ) = carregar_silver()
+
+    if not aeroportos_por_mes:
+        print(f"Nenhum arquivo encontrado em: {PASTA_SILVER}/<idEmpresa>/<idAeroporto>/awsCustoDiario_YYYY-MM.csv")
         return
 
+    meses = sorted(aeroportos_por_mes.keys())
     primeiro_mes = meses[0]
-    total_arquivos = 0
+    qtd_aeroportos_ativos = len(metadados_aeroporto)
 
+    total_arquivos = 0
     for ano, mes in meses:
-        clientes_mes = sorted(clientes_por_mes.get((ano, mes), set()))
-        for client_id in clientes_mes:
-            json_gold = construir_json_cliente_mes(
-                client_id=client_id,
+        for id_empresa, id_aeroporto in sorted(aeroportos_por_mes[(ano, mes)]):
+            json_gold = construir_json_aeroporto_mes(
+                id_empresa=id_empresa,
+                id_aeroporto=id_aeroporto,
                 ano=ano,
                 mes=mes,
-                dados_aws=dados_aws,
-                dados_voos=dados_voos,
+                aws_por_dia_aeroporto=aws_por_dia_aeroporto,
+                voos_por_dia_aeroporto=voos_por_dia_aeroporto,
+                voos_totais_dia=voos_totais_dia,
+                metadados_aeroporto=metadados_aeroporto,
                 usd_brl=usd_brl,
                 equipe_brl_mensal=equipe_brl_mensal,
                 margem=margem,
-                orcamento_mensal=orcamentos.get(client_id, 0.0),
+                orcamento_total_mensal_usd=orcamento_total_mensal_usd,
                 primeiro_mes=primeiro_mes,
+                qtd_aeroportos_ativos=qtd_aeroportos_ativos,
             )
 
-            caminho_saida = PASTA_GOLD / client_id / f"{ano:04d}-{mes:02d}.json"
+            caminho_saida = PASTA_GOLD / str(id_empresa) / str(id_aeroporto) / f"{ano:04d}-{mes:02d}.json"
             caminho_saida.parent.mkdir(parents=True, exist_ok=True)
             with caminho_saida.open("w", encoding="utf-8") as arquivo_json:
                 json.dump(json_gold, arquivo_json, ensure_ascii=False, indent=2)
 
             total_arquivos += 1
-            print(f"gold={client_id}/{ano:04d}-{mes:02d}.json")
+            print(f"gold={id_empresa}/{id_aeroporto}/{ano:04d}-{mes:02d}.json")
 
     print(f"Concluido silver->gold. jsons_gerados={total_arquivos}")
 
@@ -374,29 +379,21 @@ def processar_todos(
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "ETL financeiro silver->gold lendo 02-silver/<empresa>/awsCustoDiario_YYYY-MM.csv "
-            "e gerando 03-gold/<empresa>/YYYY-MM.json."
+            "ETL financeiro silver->gold lendo 02-silver/<idEmpresa>/<idAeroporto>/awsCustoDiario_YYYY-MM.csv "
+            "e gerando 03-gold/<idEmpresa>/<idAeroporto>/YYYY-MM.json."
         )
     )
     parser.add_argument("--usdBrl", type=float, default=5.40)
     parser.add_argument("--equipeMensalBrl", type=float, default=10000.0)
     parser.add_argument("--margem", type=float, default=0.15)
-    parser.add_argument("--orcamentoAlpha", type=float, default=ORCAMENTO_PADRAO["alpha"])
-    parser.add_argument("--orcamentoBeta", type=float, default=ORCAMENTO_PADRAO["beta"])
-    parser.add_argument("--orcamentoGamma", type=float, default=ORCAMENTO_PADRAO["gamma"])
-    parser.add_argument("--orcamentoDelta", type=float, default=ORCAMENTO_PADRAO["delta"])
+    parser.add_argument("--orcamentoTotalMensalUsd", type=float, default=2690.0)
     args = parser.parse_args()
 
     processar_todos(
         usd_brl=args.usdBrl,
         equipe_brl_mensal=args.equipeMensalBrl,
         margem=args.margem,
-        orcamentos={
-            "alpha": args.orcamentoAlpha,
-            "beta": args.orcamentoBeta,
-            "gamma": args.orcamentoGamma,
-            "delta": args.orcamentoDelta,
-        },
+        orcamento_total_mensal_usd=args.orcamentoTotalMensalUsd,
     )
 
 

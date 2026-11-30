@@ -62,8 +62,14 @@ def processar_csv_empresa(caminho_bronze: Path, empresa: str) -> tuple[int, int,
     total_validas = 0
     total_duplicadas = 0
 
-    custos_por_dia_servico: dict[tuple[str, str], dict[str, float | int]] = defaultdict(
-        lambda: {"soma": 0.0, "n_registros": 0}
+    custos_por_dia_servico: dict[tuple[str, str], dict[str, float | int | str]] = defaultdict(
+        lambda: {
+            "soma": 0.0,
+            "n_registros": 0,
+            "idEmpresa": "",
+            "idAeroporto": "",
+            "codigoAeroporto": "",
+        }
     )
     voos_por_timestamp: dict[str, int] = {}
     chaves_vistas: set[tuple[str, str]] = set()
@@ -77,8 +83,18 @@ def processar_csv_empresa(caminho_bronze: Path, empresa: str) -> tuple[int, int,
             service = (linha.get("service") or "").strip()
             custo = parse_float_positivo(linha.get("aws_cost_usd"))
             flights = parse_int_positivo(linha.get("flights"))
+            id_empresa = (linha.get("idEmpresa") or "").strip()
+            id_aeroporto = (linha.get("idAeroporto") or "").strip()
+            codigo_aeroporto = (linha.get("codigoAeroporto") or "").strip()
 
-            if not ts or service not in SERVICOS_PERMITIDOS or custo is None or flights is None:
+            if (
+                not ts
+                or service not in SERVICOS_PERMITIDOS
+                or custo is None
+                or flights is None
+                or not id_empresa
+                or not id_aeroporto
+            ):
                 continue
 
             ts_txt = ts.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -94,6 +110,9 @@ def processar_csv_empresa(caminho_bronze: Path, empresa: str) -> tuple[int, int,
             chave_agregacao = (ts.strftime("%Y-%m-%d"), service)
             custos_por_dia_servico[chave_agregacao]["soma"] += custo
             custos_por_dia_servico[chave_agregacao]["n_registros"] += 1
+            custos_por_dia_servico[chave_agregacao]["idEmpresa"] = id_empresa
+            custos_por_dia_servico[chave_agregacao]["idAeroporto"] = id_aeroporto
+            custos_por_dia_servico[chave_agregacao]["codigoAeroporto"] = codigo_aeroporto
             total_validas += 1
 
     voos_por_dia: dict[str, int] = defaultdict(int)
@@ -115,6 +134,9 @@ def processar_csv_empresa(caminho_bronze: Path, empresa: str) -> tuple[int, int,
         linhas_saida.append(
             {
                 "date": data_txt,
+                "idEmpresa": str(valores["idEmpresa"]),
+                "idAeroporto": str(valores["idAeroporto"]),
+                "codigoAeroporto": str(valores["codigoAeroporto"]),
                 "service": service,
                 "aws_cost_usd": f"{custo_ajustado:.4f}",
                 "flights": str(voos_dia),
@@ -122,15 +144,26 @@ def processar_csv_empresa(caminho_bronze: Path, empresa: str) -> tuple[int, int,
             }
         )
 
-    pasta_empresa_silver = PASTA_SILVER / empresa
-    pasta_empresa_silver.mkdir(parents=True, exist_ok=True)
+    id_empresa = caminho_bronze.parent.parent.name
+    id_aeroporto = caminho_bronze.parent.name
+    pasta_aeroporto_silver = PASTA_SILVER / id_empresa / id_aeroporto
+    pasta_aeroporto_silver.mkdir(parents=True, exist_ok=True)
 
     parte_mes = caminho_bronze.stem.replace("awsCusto_", "")
-    caminho_silver = pasta_empresa_silver / f"awsCustoDiario_{parte_mes}.csv"
+    caminho_silver = pasta_aeroporto_silver / f"awsCustoDiario_{parte_mes}.csv"
     with caminho_silver.open("w", newline="", encoding="utf-8") as arquivo_saida:
         writer = csv.DictWriter(
             arquivo_saida,
-            fieldnames=["date", "service", "aws_cost_usd", "flights", "n_registros"],
+            fieldnames=[
+                "date",
+                "idEmpresa",
+                "idAeroporto",
+                "codigoAeroporto",
+                "service",
+                "aws_cost_usd",
+                "flights",
+                "n_registros",
+            ],
             delimiter=";",
         )
         writer.writeheader()
@@ -138,16 +171,16 @@ def processar_csv_empresa(caminho_bronze: Path, empresa: str) -> tuple[int, int,
             writer.writerow(linha)
 
     print(
-        f"empresa={empresa} bronze={caminho_bronze.name} silver={caminho_silver.name} "
+        f"empresa={id_empresa} aeroporto={id_aeroporto} bronze={caminho_bronze.name} silver={caminho_silver.name} "
         f"lidas={total_lidas} validas={total_validas} duplicadas={total_duplicadas} saida={len(linhas_saida)}"
     )
     return total_lidas, total_validas, len(linhas_saida)
 
 
 def processar_todos() -> None:
-    arquivos_bronze = sorted(PASTA_BRONZE.glob("*/awsCusto_*.csv"))
+    arquivos_bronze = sorted(PASTA_BRONZE.glob("*/*/awsCusto_*.csv"))
     if not arquivos_bronze:
-        print(f"Nenhum arquivo awsCusto_YYYY-MM.csv encontrado em: {PASTA_BRONZE}")
+        print(f"Nenhum arquivo awsCusto_YYYY-MM.csv encontrado em: {PASTA_BRONZE}/<idEmpresa>/<idAeroporto>")
         return
 
     total_lidas = 0
@@ -155,7 +188,7 @@ def processar_todos() -> None:
     total_saida = 0
 
     for caminho_bronze in arquivos_bronze:
-        empresa = caminho_bronze.parent.name
+        empresa = caminho_bronze.parent.parent.name
         lidas, validas, saida = processar_csv_empresa(caminho_bronze, empresa)
         total_lidas += lidas
         total_validas += validas
@@ -171,7 +204,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "Executa ETL financeiro bronze->silver lendo 01-bronze/<empresa>/awsCusto_YYYY-MM.csv "
-            "e gerando 02-silver/<empresa>/awsCustoDiario_YYYY-MM.csv."
+            "e gerando 02-silver/<idEmpresa>/<idAeroporto>/awsCustoDiario_YYYY-MM.csv."
         )
     )
     parser.parse_args()
