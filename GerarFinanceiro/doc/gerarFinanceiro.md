@@ -6,15 +6,13 @@ Objetivo: gerar dados simulados para alimentar o Dashboard Financeiro, passando 
 
 | Parâmetro | Valor |
 |---|---|
-| Período | 01/08/2026 a 20/11/2026 (112 dias: ago, set e out completos, nov até o dia 20). Agosto serve de mês anterior para setembro |
+| Período | 01/08/2026 até a data atual (na última janela de 6h) |
 | Frequência | 1 registro a cada 6h (00:00, 06:00, 12:00, 18:00 UTC), 4 por dia |
 | Moeda dos custos AWS | USD |
-| Equipe | R$ 10.000,00 por mês, fixo |
-| Câmbio (parâmetro) | USD_BRL = 5,40 (equipe = US$ 1.851,85/mês). Ajustar se necessário |
-| Margem | 15% sobre (AWS + equipe), cobre funcionários e lucro |
+| Câmbio (parâmetro) | USD_BRL via AwesomeAPI para conversão no Gold |
 | Clientes | 4 (Alpha, Beta, Gamma, Delta) |
 | Semente aleatória | Fixa (ex.: 42), para reprodutibilidade |
-| Onde entram equipe e 15% | **Somente na ETL (Gold).** O gerarFinanceiro (Bronze) não conhece esses valores |
+| Escopo do Bronze | Apenas custos AWS e voos |
 
 ## 2. Custos AWS (base: estimativa da calculadora)
 

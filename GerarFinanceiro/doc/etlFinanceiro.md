@@ -2,25 +2,6 @@
 
 Complemento do documento de geração de dados. Descreve o tratamento da Bronze para a Silver (CSV) e o cálculo financeiro da Silver para a Gold (JSON).
 
-## Parâmetros usados na ETL
-
-| Parâmetro | Valor |
-|---|---|
-| Período dos dados | 01/08/2026 até o dia atual (agosto é só o mês anterior de setembro) |
-| Equipe | R$ 10.000,00 por mês, fixo |
-| Câmbio (parâmetro) | USD_BRL = 5,40 (equipe = US$ 1.851,85/mês) |
-| Margem | 15% sobre (AWS + equipe), cobre funcionários e lucro |
-| Rateio | Proporcional ao consumo (voos) |
-
-Orçamento mensal por cliente (parâmetro, ~20% acima do gasto esperado):
-
-| Cliente | Gasto esperado (US$/mês) | Orçamento (US$/mês) |
-|---|---|---|
-| alpha | ~1.080 | 1.300 |
-| beta | ~570 | 700 |
-| gamma | ~380 | 460 |
-| delta | ~190 | 230 |
-
 ## 1. Silver (CSV, limpo e agregado por dia)
 
 Tratamento: remover duplicatas (timestamp + service/client_id), descartar nulos e negativos, converter tipos, tratar registros ausentes (interpolar ou sinalizar em `n_registros` < 4) e agregar por dia.
@@ -36,17 +17,15 @@ Tratamento: remover duplicatas (timestamp + service/client_id), descartar nulos 
 ```
 share_cliente     = voos_cliente_dia / voos_totais_dia
 aws_dia           = soma do custo AWS de todos os serviços no dia
-equipe_dia_usd    = (10.000 / USD_BRL) / dias_do_mes
-gasto_cliente_dia = (aws_dia + equipe_dia_usd) x share_cliente x 1,15
+gasto_cliente_dia = aws_dia
 ```
 
-Rateio proporcional ao consumo (voos). Os valores mensais são a soma dos dias.
+Os valores mensais são a soma dos dias.
 
 ### Ordem de grandeza esperada
 
-- Total cobrado da plataforma: (82,10 + 1.851,85) x 1,15 ≈ **US$ 2.224/mês**.
-- Alpha (~49%): ≈ **US$ 1.080/mês**, ≈ US$ 36/dia, ≈ **US$ 0,10 por voo**.
-- A equipe representa ~96% do custo base, e a AWS é pouco relevante no total.
+- Total da plataforma: próximo do custo AWS agregado mensal.
+- Cliente/aeroporto com mais voos tende a concentrar mais custo de processamento e servidor.
 
 ### Arquivos
 
@@ -119,12 +98,10 @@ Um JSON por cliente por mês: `gold/{client_id}/{AAAA-MM}.json`. São 16 arquivo
 
 | Categoria do dashboard | Valor |
 |---|---|
-| Servidor da aplicação | Custo AWS do EC2 rateado ao cliente |
-| Tratamento e processamento dos dados | Custo AWS das 3 Lambdas rateado ao cliente |
-| Armazenamento dos dados coletados | Custo AWS do S3 rateado ao cliente |
-| Equipe e margem (nova categoria) | Gasto do cliente − soma das 3 categorias AWS (equipe rateada + 15%) |
-
-As categorias AWS entram a custo, sem margem. As quatro categorias somam o `gasto_mes_usd`, e `pct` soma 100. Banco de dados, Transferência de dados e Outros não existem na estimativa e ficam fora, a menos que sejam adicionadas.
+| Processador | Custo AWS das 3 Lambdas |
+| Servidor | Custo AWS do EC2 |
+| Armazenamento | Custo AWS do S3 |
+As tres categorias somam o `gasto_mes` e `pct` soma 100.
 
 ## 3. Mapeamento dashboard → dado
 

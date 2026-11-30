@@ -148,14 +148,11 @@ def construir_json_aeroporto_mes(
     voos_totais_dia: dict[tuple[int, int, int], int],
     metadados_aeroporto: dict[tuple[int, int], dict[str, str]],
     usd_brl: float,
-    equipe_brl_mensal: float,
-    margem: float,
     orcamento_total_mensal_usd: float,
     primeiro_mes: tuple[int, int],
     qtd_aeroportos_ativos: int,
 ) -> dict:
     dias_no_mes = calendar.monthrange(ano, mes)[1]
-    equipe_dia_usd = (equipe_brl_mensal / usd_brl) / dias_no_mes if usd_brl > 0 else 0.0
 
     gasto_diario: list[float] = []
     voos_diarios: list[int] = []
@@ -169,8 +166,6 @@ def construir_json_aeroporto_mes(
         chave_dia = (ano, mes, dia)
 
         voos_aeroporto = voos_por_dia_aeroporto.get(chave_dia_aeroporto, 0)
-        voos_total_dia = voos_totais_dia.get(chave_dia, 0)
-        share_equipe = (voos_aeroporto / voos_total_dia) if voos_total_dia > 0 else (1.0 / max(qtd_aeroportos_ativos, 1))
 
         aws_servicos = aws_por_dia_aeroporto.get(chave_dia_aeroporto, {})
         aws_ec2 = aws_servicos.get("EC2", 0.0)
@@ -182,7 +177,7 @@ def construir_json_aeroporto_mes(
         )
         aws_dia = aws_ec2 + aws_s3 + aws_lambda
 
-        gasto_dia = (aws_dia + (equipe_dia_usd * share_equipe)) * (1.0 + margem)
+        gasto_dia = aws_dia
 
         if aws_dia > 0 or voos_aeroporto > 0:
             dias_com_dados.append(dia)
@@ -231,17 +226,13 @@ def construir_json_aeroporto_mes(
 
     ano_ant, mes_ant = mes_anterior(ano, mes)
     dias_no_mes_anterior = calendar.monthrange(ano_ant, mes_ant)[1]
-    equipe_dia_ant_usd = (equipe_brl_mensal / usd_brl) / dias_no_mes_anterior if usd_brl > 0 else 0.0
 
     gasto_diario_ant = []
     voos_diarios_ant = []
     for dia in range(1, dias_no_mes_anterior + 1):
         chave_ant_aeroporto = (id_empresa, id_aeroporto, ano_ant, mes_ant, dia)
-        chave_ant_dia = (ano_ant, mes_ant, dia)
 
         voos_ant = voos_por_dia_aeroporto.get(chave_ant_aeroporto, 0)
-        voos_total_ant = voos_totais_dia.get(chave_ant_dia, 0)
-        share_equipe_ant = (voos_ant / voos_total_ant) if voos_total_ant > 0 else (1.0 / max(qtd_aeroportos_ativos, 1))
 
         aws_ant = aws_por_dia_aeroporto.get(chave_ant_aeroporto, {})
         aws_ant_total = (
@@ -251,7 +242,7 @@ def construir_json_aeroporto_mes(
             + aws_ant.get("Lambda-BronzeToSilver", 0.0)
             + aws_ant.get("Lambda-SilverToGold", 0.0)
         )
-        gasto_ant = (aws_ant_total + (equipe_dia_ant_usd * share_equipe_ant)) * (1.0 + margem)
+        gasto_ant = aws_ant_total
 
         gasto_diario_ant.append(gasto_ant)
         voos_diarios_ant.append(voos_ant)
@@ -292,14 +283,11 @@ def construir_json_aeroporto_mes(
         mes_anterior_acumulado = alinhar_mes_anterior(acumulado_ant, dias_no_mes)
 
     custo_por_voo = round((gasto_mes / voos_mes), 2) if voos_mes > 0 else 0.0
-    comp_aws_total = comp_ec2 + comp_lambda + comp_s3
-    comp_equipe_margem = round(gasto_mes - comp_aws_total, 2)
 
     composicao = [
-        {"categoria": "Servidor da aplicação", "valor_usd": round(comp_ec2, 2)},
-        {"categoria": "Tratamento e processamento dos dados", "valor_usd": round(comp_lambda, 2)},
-        {"categoria": "Armazenamento dos dados coletados", "valor_usd": round(comp_s3, 2)},
-        {"categoria": "Equipe e margem", "valor_usd": comp_equipe_margem},
+        {"categoria": "Processador", "valor_usd": round(comp_lambda, 2)},
+        {"categoria": "Servidor", "valor_usd": round(comp_ec2, 2)},
+        {"categoria": "Armazenamento", "valor_usd": round(comp_s3, 2)},
     ]
     for item in composicao:
         item["pct"] = round((item["valor_usd"] / gasto_mes) * 100.0, 1) if gasto_mes > 0 else 0.0
@@ -388,8 +376,6 @@ def construir_json_aeroporto_mes(
 
 def processar_todos(
     usd_brl: float,
-    equipe_brl_mensal: float,
-    margem: float,
     orcamento_total_mensal_usd: float,
 ) -> None:
     (
@@ -421,8 +407,6 @@ def processar_todos(
                 voos_totais_dia=voos_totais_dia,
                 metadados_aeroporto=metadados_aeroporto,
                 usd_brl=usd_brl,
-                equipe_brl_mensal=equipe_brl_mensal,
-                margem=margem,
                 orcamento_total_mensal_usd=orcamento_total_mensal_usd,
                 primeiro_mes=primeiro_mes,
                 qtd_aeroportos_ativos=qtd_aeroportos_ativos,
@@ -447,8 +431,6 @@ def main() -> None:
         )
     )
     parser.add_argument("--usdBrlFallback", type=float, default=5.40)
-    parser.add_argument("--equipeMensalBrl", type=float, default=10000.0)
-    parser.add_argument("--margem", type=float, default=0.15)
     parser.add_argument("--orcamentoTotalMensalUsd", type=float, default=2690.0)
     args = parser.parse_args()
 
@@ -456,8 +438,6 @@ def main() -> None:
 
     processar_todos(
         usd_brl=cotacao_usd_brl,
-        equipe_brl_mensal=args.equipeMensalBrl,
-        margem=args.margem,
         orcamento_total_mensal_usd=args.orcamentoTotalMensalUsd,
     )
 
