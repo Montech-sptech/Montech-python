@@ -2,6 +2,8 @@ import argparse
 import calendar
 import csv
 import json
+from urllib.error import URLError
+from urllib.request import urlopen
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -20,6 +22,8 @@ SERVICOS = {
     "Lambda-SilverToGold",
 }
 
+URL_AWESOMEAPI_USDBRL = "https://economia.awesomeapi.com.br/json/last/USD-BRL"
+
 
 def para_float(valor: str | None) -> float:
     try:
@@ -33,6 +37,26 @@ def para_int(valor: str | None) -> int:
         return int((valor or "").strip())
     except (TypeError, ValueError):
         return 0
+
+
+def obter_cotacao_usd_brl_awesomeapi(fallback: float) -> float:
+    try:
+        with urlopen(URL_AWESOMEAPI_USDBRL, timeout=10) as resposta:
+            payload = json.loads(resposta.read().decode("utf-8"))
+        bid = payload.get("USDBRL", {}).get("bid")
+        cotacao = float(str(bid))
+        if cotacao <= 0:
+            raise ValueError("Cotacao invalida")
+        return cotacao
+    except (URLError, ValueError, json.JSONDecodeError, TimeoutError) as erro:
+        print(f"Aviso: falha ao obter cotacao na AwesomeAPI ({erro}). Usando fallback={fallback}.")
+        return fallback
+
+
+def em_brl(valor_usd: float | None, cotacao_usd_brl: float) -> float | None:
+    if valor_usd is None:
+        return None
+    return round(valor_usd * cotacao_usd_brl, 2)
 
 
 def mes_anterior(ano: int, mes: int) -> tuple[int, int]:
@@ -292,11 +316,45 @@ def construir_json_aeroporto_mes(
     data_referencia = f"{ano:04d}-{mes:02d}-{max(dias_decorridos, 1):02d}"
     pct_mes_decorrido = round((dias_decorridos / dias_no_mes) * 100.0, 1) if dias_no_mes > 0 else 0.0
 
+    composicao_brl = [
+        {
+            "categoria": item["categoria"],
+            "valor_brl": em_brl(float(item["valor_usd"]), usd_brl),
+            "pct": item["pct"],
+        }
+        for item in composicao
+    ]
+
+    serie_diaria_brl = [
+        {
+            "dia": item["dia"],
+            "gasto_brl": em_brl(float(item["gasto_usd"]), usd_brl),
+            "acumulado_brl": em_brl(float(item["acumulado_usd"]), usd_brl),
+            "voos": item["voos"],
+        }
+        for item in serie_diaria
+    ]
+
+    projecao_serie_brl = [
+        {
+            "dia": item["dia"],
+            "acumulado_brl": em_brl(float(item["acumulado_usd"]), usd_brl),
+        }
+        for item in projecao_serie
+    ]
+
+    mes_anterior_acumulado_brl = (
+        [em_brl(float(valor), usd_brl) for valor in mes_anterior_acumulado]
+        if mes_anterior_acumulado is not None
+        else None
+    )
+
     return {
         "idEmpresa": id_empresa,
         "idAeroporto": id_aeroporto,
         "codigoAeroporto": metadata["codigoAeroporto"],
         "client_id": metadata["codigoAeroporto"],
+        "cotacao_usd_brl": round(usd_brl, 4),
         "periodo": f"{ano:04d}-{mes:02d}",
         "mes_fechado": mes_fechado,
         "data_referencia": data_referencia,
@@ -304,31 +362,36 @@ def construir_json_aeroporto_mes(
         "dias_decorridos": dias_decorridos,
         "dias_restantes": dias_restantes,
         "pct_mes_decorrido": pct_mes_decorrido,
-        "orcamento_mensal_usd": orcamento_mensal,
-        "gasto_mes_usd": gasto_mes,
+        "orcamento_mensal_brl": em_brl(orcamento_mensal, usd_brl),
+        "gasto_mes_brl": em_brl(gasto_mes, usd_brl),
         "orcamento_consumido_pct": orcamento_consumido_pct,
-        "projecao_fechamento_usd": projecao_fechamento,
+        "projecao_fechamento_brl": em_brl(projecao_fechamento, usd_brl),
         "projecao_consumo_pct": projecao_consumo_pct,
-        "folga_projetada_usd": folga_projetada,
-        "gasto_mes_anterior_usd": gasto_mes_anterior,
-        "variacao_vs_mes_anterior_usd": variacao_vs_mes_anterior_usd,
+        "folga_projetada_brl": em_brl(folga_projetada, usd_brl),
+        "gasto_mes_anterior_brl": em_brl(gasto_mes_anterior, usd_brl),
+        "variacao_vs_mes_anterior_brl": em_brl(variacao_vs_mes_anterior_usd, usd_brl),
         "variacao_vs_mes_anterior_pct": variacao_vs_mes_anterior_pct,
-        "gasto_medio_diario_usd": gasto_medio_diario,
+        "gasto_medio_diario_brl": em_brl(gasto_medio_diario, usd_brl),
         "variacao_media_diaria_pct": variacao_media_diaria_pct,
         "voos_mes": voos_mes,
         "voos_mes_anterior_mesmo_periodo": voos_mes_anterior_mesmo_periodo,
         "variacao_voos_pct": variacao_voos_pct,
-        "custo_por_voo_usd": custo_por_voo,
-        "dia_mais_caro": dia_mais_caro,
-        "dia_mais_barato": dia_mais_barato,
-        "composicao": composicao,
-        "serie_diaria": serie_diaria,
-        "mes_anterior_acumulado": mes_anterior_acumulado,
-        "projecao_serie": projecao_serie,
+        "custo_por_voo_brl": em_brl(custo_por_voo, usd_brl),
+        "dia_mais_caro": {"dia": dia_mais_caro["dia"], "valor_brl": em_brl(dia_mais_caro["valor_usd"], usd_brl)},
+        "dia_mais_barato": {"dia": dia_mais_barato["dia"], "valor_brl": em_brl(dia_mais_barato["valor_usd"], usd_brl)},
+        "composicao": composicao_brl,
+        "serie_diaria": serie_diaria_brl,
+        "mes_anterior_acumulado": mes_anterior_acumulado_brl,
+        "projecao_serie": projecao_serie_brl,
     }
 
 
-def processar_todos(usd_brl: float, equipe_brl_mensal: float, margem: float, orcamento_total_mensal_usd: float) -> None:
+def processar_todos(
+    usd_brl: float,
+    equipe_brl_mensal: float,
+    margem: float,
+    orcamento_total_mensal_usd: float,
+) -> None:
     (
         aws_por_dia_aeroporto,
         voos_por_dia_aeroporto,
@@ -383,14 +446,16 @@ def main() -> None:
             "e gerando 03-gold/<idEmpresa>/<idAeroporto>/YYYY-MM.json."
         )
     )
-    parser.add_argument("--usdBrl", type=float, default=5.40)
+    parser.add_argument("--usdBrlFallback", type=float, default=5.40)
     parser.add_argument("--equipeMensalBrl", type=float, default=10000.0)
     parser.add_argument("--margem", type=float, default=0.15)
     parser.add_argument("--orcamentoTotalMensalUsd", type=float, default=2690.0)
     args = parser.parse_args()
 
+    cotacao_usd_brl = obter_cotacao_usd_brl_awesomeapi(args.usdBrlFallback)
+
     processar_todos(
-        usd_brl=args.usdBrl,
+        usd_brl=cotacao_usd_brl,
         equipe_brl_mensal=args.equipeMensalBrl,
         margem=args.margem,
         orcamento_total_mensal_usd=args.orcamentoTotalMensalUsd,

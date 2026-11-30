@@ -6,7 +6,7 @@ Complemento do documento de geração de dados. Descreve o tratamento da Bronze 
 
 | Parâmetro | Valor |
 |---|---|
-| Período dos dados | 01/08/2026 a 20/11/2026 (agosto é só o mês anterior de setembro) |
+| Período dos dados | 01/08/2026 até o dia atual (agosto é só o mês anterior de setembro) |
 | Equipe | R$ 10.000,00 por mês, fixo |
 | Câmbio (parâmetro) | USD_BRL = 5,40 (equipe = US$ 1.851,85/mês) |
 | Margem | 15% sobre (AWS + equipe), cobre funcionários e lucro |
