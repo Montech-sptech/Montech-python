@@ -61,7 +61,8 @@ def process_chamado_bronze_local(path_bronze: str, silver_root: str):
     # garantir coerencia: evento prevalece sobre statusChamado
     obj['statusChamado'] = obj['evento']
 
-    if obj['tipoChamado'] not in ('ATENCAO', 'CRITICO'):
+    # aceitar tipos conhecidos: ATENCAO, CRITICO e PROGRESSIVO (progressão de ATENCAO->CRITICO)
+    if obj['tipoChamado'] not in ('ATENCAO', 'CRITICO', 'PROGRESSIVO'):
         return False, 'tipoChamado invalido'
 
     # evento must be ABERTO or FECHADO
