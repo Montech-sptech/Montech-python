@@ -169,3 +169,87 @@ Para encerrar, use `Ctrl+C`. O script tenta reenviar os arquivos pendentes antes
 | Temperatura da CPU vazia | No Windows, terminal sem permissão de Administrador, ou a máquina não expõe o sensor |
 | `Erro ao conectar ao banco de dados` | Credenciais do `.env` incorretas ou MySQL inacessível |
 | `Servidor sem empresa/aeroporto definido` | O token não tem empresa e aeroporto vinculados no banco |
+
+---
+
+## Execução local da ETL (sem AWS e sem MySQL)
+
+O projeto possui um executor local que simula o Data Lake usando pastas do próprio computador. Ele reutiliza as transformações de Bronze -> Silver e Silver -> Gold, sem acessar S3, Lambdas ou banco de dados.
+
+### Estrutura esperada
+
+Coloque os arquivos de captura na pasta Bronze, mantendo a hierarquia criada pelo coletor:
+
+```text
+bronze/
+└── <empresa>/
+    └── <id-aeroporto>/
+        └── <token-servidor>/
+            └── <DD-MM-AAAA>/
+                └── <HH>/
+                    ├── <token>-...-components.csv
+                    └── <token>-...-processos.csv
+```
+
+As pastas `silver/` e `gold/` serão criadas automaticamente. O executor não move nem apaga arquivos da Bronze.
+
+### Instalação
+
+Com Python 3.9 ou superior, na raiz do repositório:
+
+```bash
+python -m venv .venv
+```
+
+Windows (PowerShell):
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+Linux:
+
+```bash
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+### Executar o fluxo completo
+
+Windows, Linux ou macOS:
+
+```bash
+python etl_local.py
+```
+
+O comando executa Bronze -> Silver e depois Silver -> Gold.
+
+Executar somente uma etapa:
+
+```bash
+python etl_local.py --etapa bronze-silver
+python etl_local.py --etapa silver-gold
+```
+
+Também é possível informar diretórios diferentes:
+
+```bash
+python etl_local.py --bronze ./bronze --silver ./silver --gold ./gold
+```
+
+### Saídas geradas
+
+- `silver/<empresa>/<aeroporto>/<token>/...`: CSV de componentes tratados e JSON de processos.
+- `gold/series/<empresa>/<aeroporto>/<token>/<data>.json`: séries temporais por dia.
+- `gold/diagnostico/<empresa>/<aeroporto>/<token>.json`: agregações e estatísticas por resolução.
+- `gold/atual/<empresa>/<aeroporto>/<token>.json`: snapshot mais recente.
+- `gold/java-alertas/<token>.json`: payload de métricas preparado para o serviço Java.
+- `gold/processos/<empresa>/<aeroporto>/<token>.json`: processos mais recentes, quando disponíveis.
+
+### Observações
+
+- A execução local da ETL não precisa de arquivo `.env`, credenciais AWS ou MySQL.
+- Para gerar Bronze usando o coletor `Script_Extracao.py`, o coletor continua precisando do MySQL para autenticar o usuário e localizar o servidor. A execução local da ETL começa a partir dos CSVs já existentes na Bronze.
+- A execução AWS existente não foi substituída: `etl_1.py` e as funções Lambda continuam disponíveis.
+- Para testar com segurança, use uma cópia dos CSVs reais em `bronze/`. A ETL não altera os originais.
