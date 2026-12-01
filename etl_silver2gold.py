@@ -475,15 +475,35 @@ def processos_from_list(processes: list) -> dict:
     # normalize fields and sort by cpu descending
     norm = []
     for p in processes:
+        raw_pid = p.get('pid') if p.get('pid') not in (None, '') else p.get('PID')
+        raw_nome = p.get('nome') if p.get('nome') not in (None, '') else p.get('Nome')
+        raw_cpu = p.get('cpu') if p.get('cpu') not in (None, '') else (
+            p.get('cpu_pct') if p.get('cpu_pct') not in (None, '') else p.get('CPU')
+        )
+        raw_mem = p.get('mem') if p.get('mem') not in (None, '') else (
+            p.get('mem_pct') if p.get('mem_pct') not in (None, '') else p.get('RAM')
+        )
+        raw_status = p.get('status') if p.get('status') not in (None, '') else p.get('Status')
+
+        pid_val = int(float(raw_pid)) if raw_pid not in (None, '') else None
+        nome_val = str(raw_nome).strip() if raw_nome not in (None, '') else None
+        if not nome_val or pid_val in (None, 0):
+            continue
+
+        cpu_val = float(raw_cpu) if raw_cpu not in (None, '') else 0.0
+        mem_val = float(raw_mem) if raw_mem not in (None, '') else 0.0
+
         entry = {}
-        entry['pid'] = int(p.get('pid')) if p.get('pid') not in (None, '') else None
-        entry['nome'] = p.get('nome')
+        entry['pid'] = pid_val
+        entry['nome'] = nome_val
         entry['usuario'] = p.get('usuario') if 'usuario' in p else None
-        entry['cpu'] = float(p.get('cpu')) if p.get('cpu') not in (None, '') else None
-        entry['mem'] = float(p.get('mem')) if p.get('mem') not in (None, '') else None
+        entry['cpu'] = cpu_val
+        entry['cpu_pct'] = cpu_val
+        entry['mem'] = mem_val
+        entry['mem_pct'] = mem_val
         entry['redeKBs'] = float(p.get('redeKBs')) if p.get('redeKBs') not in (None, '') else None
         entry['swapMB'] = float(p.get('swapMB')) if p.get('swapMB') not in (None, '') else None
-        entry['status'] = p.get('status') if 'status' in p else None
+        entry['status'] = raw_status
         norm.append(entry)
 
     norm_sorted = sorted(norm, key=lambda x: (-(x['cpu'] or 0)))[:20]

@@ -206,6 +206,10 @@ def lambda_handler(event, context):
             results.append({'silver': key})
             continue
 
+        if not _is_components_key(key):
+            results.append({'silver': key, 'skipped': 'not_components_csv'})
+            continue
+
         df = parse_silver_csv(tmp_path)
 
         # for every local date in df, update series file
