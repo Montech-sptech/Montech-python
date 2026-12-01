@@ -19,7 +19,9 @@ PASSO_REGISTRO = timedelta(hours=6)
 
 REGISTROS_DIA = 4
 SEMENTE_PADRAO = 42
-REGIAO_AWS = "us-east-1"
+REGIAO_AWS_SAOPAULO = "sa-east-1"
+REGIAO_AWS_N_VIRGINIA = "us-east-1"
+MINUTOS_MES_AWS = 43_800
 
 DISTRIBUICAO_HORA = {0: 0.10, 6: 0.35, 12: 0.35, 18: 0.20}
 
@@ -30,11 +32,48 @@ AEROPORTOS = [
 ]
 
 SERVICOS_AWS = {
-    "S3": {"custo_mensal_usd": 2.35, "fator_variavel": True, "ruido": 0.02, "usage_unit": "GB-month"},
-    "EC2": {"custo_mensal_usd": 30.37, "fator_variavel": False, "ruido": 0.01, "usage_unit": "instance-hours"},
-    "Lambda-Captura": {"custo_mensal_usd": 16.46, "fator_variavel": True, "ruido": 0.02, "usage_unit": "invocations"},
-    "Lambda-BronzeToSilver": {"custo_mensal_usd": 16.46, "fator_variavel": True, "ruido": 0.02, "usage_unit": "invocations"},
-    "Lambda-SilverToGold": {"custo_mensal_usd": 16.46, "fator_variavel": True, "ruido": 0.02, "usage_unit": "invocations"},
+    "S3": {
+        "custo_mensal_usd": 0.23,
+        "fator_variavel": True,
+        "ruido": 0.10,
+        "usage_unit": "GB-month",
+        "region": REGIAO_AWS_SAOPAULO,
+    },
+    "EC2": {
+        "custo_mensal_usd": 70.14,
+        "fator_variavel": False,
+        "ruido": 0.07,
+        "usage_unit": "instance-hours",
+        "region": REGIAO_AWS_SAOPAULO,
+    },
+    "Lambda-Captura": {
+        "custo_mensal_usd": 1.67,
+        "fator_variavel": True,
+        "ruido": 0.10,
+        "usage_unit": "invocations",
+        "region": REGIAO_AWS_SAOPAULO,
+    },
+    "Lambda-BronzeToSilver": {
+        "custo_mensal_usd": 16.58,
+        "fator_variavel": True,
+        "ruido": 0.10,
+        "usage_unit": "invocations",
+        "region": REGIAO_AWS_SAOPAULO,
+    },
+    "Lambda-SilverToGold": {
+        "custo_mensal_usd": 16.58,
+        "fator_variavel": True,
+        "ruido": 0.10,
+        "usage_unit": "invocations",
+        "region": REGIAO_AWS_SAOPAULO,
+    },
+    "VPC-IPv4Publico": {
+        "custo_mensal_usd": 7.30,
+        "fator_variavel": False,
+        "ruido": 0.07,
+        "usage_unit": "public-ipv4-hours",
+        "region": REGIAO_AWS_N_VIRGINIA,
+    },
 }
 
 COLUNAS_AWS = [
@@ -102,7 +141,7 @@ def fator_carga_operacional(timestamp: datetime) -> float:
     fim_de_semana = 0.88 if timestamp.weekday() >= 5 else 1.0
     fator_hora = DISTRIBUICAO_HORA[timestamp.hour]
     fator_tendencia = fator_mes(timestamp)
-    ruido = random.uniform(0.96, 1.04)
+    ruido = random.uniform(0.85, 1.15)
     return max(fim_de_semana * fator_hora * fator_tendencia * ruido, 0.1)
 
 
@@ -111,12 +150,32 @@ def timestamp_utc_iso(ts_brasilia: datetime) -> str:
 
 
 def usage_value(service: str, timestamp: datetime) -> float:
-    if service == "EC2":
+    if service in {"EC2", "VPC-IPv4Publico"}:
         return 12.0
     if service.startswith("Lambda"):
         return 1080.0
-    semanas_desde_inicio = (timestamp - INICIO_PERIODO).days / 7.0
-    return 3.0 * (1.0 + semanas_desde_inicio * 0.01)
+    if service == "S3":
+        minutos_desde_inicio = max((timestamp - INICIO_PERIODO).total_seconds() / 60.0, 0.0)
+        return 10.0 + (minutos_desde_inicio / MINUTOS_MES_AWS)
+    return 10.0
+
+
+def custo_s3_acumulado_por_minuto(timestamp: datetime) -> float:
+    minutos_desde_inicio = max((timestamp - INICIO_PERIODO).total_seconds() / 60.0, 0.0)
+    custo_por_minuto_s3 = SERVICOS_AWS["S3"]["custo_mensal_usd"] / MINUTOS_MES_AWS
+    return custo_por_minuto_s3 * minutos_desde_inicio
+
+
+def custo_s3_rateado_com_carryover(timestamp: datetime) -> float:
+    custo_por_minuto_s3 = SERVICOS_AWS["S3"]["custo_mensal_usd"] / MINUTOS_MES_AWS
+    custo_janela = custo_por_minuto_s3 * (PASSO_REGISTRO.total_seconds() / 60.0)
+    inicio_mes = timestamp.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    carryover = custo_s3_acumulado_por_minuto(inicio_mes)
+    dias_no_mes = calendar.monthrange(timestamp.year, timestamp.month)[1]
+    registros_no_mes = max(dias_no_mes * REGISTROS_DIA, 1)
+    carryover_rateado = carryover / registros_no_mes
+
+    return custo_janela + carryover_rateado
 
 
 def gerar_base_plataforma(timestamps: list[datetime]) -> list[dict]:
@@ -134,16 +193,20 @@ def gerar_base_plataforma(timestamps: list[datetime]) -> list[dict]:
         fator_variavel = carga_por_timestamp[ts] / (media_mes.get(chave_mes, 1.0) or 1.0)
 
         for service, config in SERVICOS_AWS.items():
-            base = config["custo_mensal_usd"] / (dias_no_mes * REGISTROS_DIA)
-            custo = base * (0.7 + 0.3 * fator_variavel) if config["fator_variavel"] else base
-            custo *= random.uniform(1.0 - config["ruido"], 1.0 + config["ruido"])
+            if service == "S3":
+                custo = custo_s3_rateado_com_carryover(ts)
+            else:
+                base = config["custo_mensal_usd"] / (dias_no_mes * REGISTROS_DIA)
+                custo = base * (0.7 + 0.3 * fator_variavel) if config["fator_variavel"] else base
+                custo *= random.uniform(1.0 - config["ruido"], 1.0 + config["ruido"])
+
             linhas.append(
                 {
                     "_ts_local": ts,
                     "_mes_ref": ts.strftime("%Y-%m"),
                     "timestamp_utc": timestamp_utc_iso(ts),
                     "service": service,
-                    "region": REGIAO_AWS,
+                    "region": config["region"],
                     "aws_cost_usd": f"{max(custo, 0.0):.4f}",
                     "usage_value": f"{usage_value(service, ts):.4f}",
                     "usage_unit": config["usage_unit"],
@@ -172,8 +235,6 @@ def main() -> None:
     args = parser.parse_args()
 
     random.seed(args.semente)
-    participacao_por_aeroporto = definir_participacao_por_aeroporto()
-
     fim_periodo = fim_periodo_inclusivo_atual()
     timestamps = gerar_timestamps(fim_periodo)
     linhas_plataforma = gerar_base_plataforma(timestamps)
@@ -188,7 +249,6 @@ def main() -> None:
         for aeroporto in AEROPORTOS:
             id_empresa = aeroporto["idEmpresa"]
             id_aeroporto = aeroporto["idAeroporto"]
-            share = participacao_por_aeroporto.get(id_aeroporto, 0.0)
 
             chave = (id_empresa, id_aeroporto, mes_txt)
             saida.setdefault(chave, []).append(
@@ -199,8 +259,8 @@ def main() -> None:
                     "codigoAeroporto": aeroporto["codigoAeroporto"],
                     "service": linha["service"],
                     "region": linha["region"],
-                    "aws_cost_usd": f"{(custo_total * share):.4f}",
-                    "usage_value": f"{(usage_total * share):.4f}",
+                    "aws_cost_usd": f"{custo_total:.4f}",
+                    "usage_value": f"{usage_total:.4f}",
                     "usage_unit": linha["usage_unit"],
                 }
             )
