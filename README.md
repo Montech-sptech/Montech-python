@@ -58,30 +58,47 @@ O envio à Lambda usa apenas a biblioteca padrão do Python (`urllib`), sem inst
 
 ---
 
-## Configuração do MySQL
+## Configuração do MySQL e da URL da Lambda
 
-Crie um arquivo `.env` na raiz do projeto, copie e cole o template abaixo e preencha com as suas credenciais:
+Crie um arquivo `.env` na raiz do projeto, copie e cole o template abaixo e preencha com as suas credenciais (e opcionalmente a URL da sua Lambda):
 
 ```env
 DB_HOST=localhost
 DB_USER=UserBanco
 DB_PASSWORD=SenhaUser
 DB_NAME=NomeDataBase
+URL_LAMBDA=https://<id-da-funcao>.lambda-url.us-east-1.on.aws/
 ```
 
 ---
 
 ## Configuração da Lambda (envio ao S3)
 
-No topo do `Script_Extracao.py`, preencha a constante com a **Function URL** da Lambda:
+O `Script_Extracao.py` lê a variável `URL_LAMBDA` do `.env` (caso não esteja definida, usa a URL padrão configurada no topo do script):
 
 ```python
-URL_LAMBDA = "https://<id-da-funcao>.lambda-url.us-east-1.on.aws/"
+URL_LAMBDA = os.getenv("URL_LAMBDA", "https://<id-da-funcao>.lambda-url.us-east-1.on.aws/")
 ```
 
-- Substitua `<id-da-funcao>` pela URL real da sua função (aba **Configuração → URL da função** no console da AWS).
-- A URL fica entre aspas, **sem espaços** no início ou no fim. O script remove espaços sobrando, mas vale conferir.
-- Enquanto `URL_LAMBDA` estiver vazia, os envios falham com um aviso e os CSVs continuam salvos localmente.
+### Como pegar a `URL_LAMBDA` da sua função `montech-ingest`
+
+Se você (ou um colega) criou a própria Lambda na sua conta AWS, pegue a **Function URL** de uma das 3 formas:
+
+1. **Pelo script de deploy (`deploy_lambdas.sh`):** ao final da execução ele imprime `FUNC_URL=https://...lambda-url.us-east-1.on.aws/`.
+2. **Pelo AWS CLI:**
+   ```bash
+   aws lambda get-function-url-config \
+     --region us-east-1 \
+     --function-name montech-ingest \
+     --query FunctionUrl \
+     --output text
+   ```
+3. **Pelo Console da AWS:**
+   - Acesse **AWS Lambda** → **Functions** → **`montech-ingest`**.
+   - Vá em **Configuration** (Configuração) → **Function URL** (URL da função).
+   - Copie o link exibido (formato `https://<id>.lambda-url.us-east-1.on.aws/`).
+
+Depois de copiar, cole no seu `.env` (`URL_LAMBDA=...`, sem espaços no início ou fim). Enquanto `URL_LAMBDA` estiver vazia ou apontando para uma Lambda inexistente, os envios falham com aviso e os CSVs continuam salvos localmente.
 
 ### Como a Lambda recebe os arquivos
 

@@ -44,7 +44,7 @@ load_dotenv()
 # URL da Lambda (Function URL) que recebe os CSVs e grava no S3.
 # PREENCHER com a URL real, por exemplo:
 # "https://xxxxxxxx.lambda-url.us-east-1.on.aws/"
-URL_LAMBDA = "https://jgx4vsd6qcxbqqtxhw5zx5rcma0ustkp.lambda-url.us-east-1.on.aws/"
+URL_LAMBDA = os.getenv("URL_LAMBDA", "https://jgx4vsd6qcxbqqtxhw5zx5rcma0ustkp.lambda-url.us-east-1.on.aws/")
 
 # Tempo máximo (segundos) de espera pela resposta da Lambda.
 TIMEOUT_LAMBDA_SEGUNDOS = 30
