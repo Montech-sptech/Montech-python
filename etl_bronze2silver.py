@@ -213,14 +213,24 @@ def bronze_to_silver(
     df_work['partial_minute'] = len(df_work) < expected_records
 
     # Grava o CSV silver com os mesmos registros (resolução 10s)
-    norm = os.path.normpath(bronze_components_path)
-    parts = norm.replace('\\', '/').split('/')
-    if '01-bronze' in parts:
-        idx = parts.index('01-bronze')
-        relative = parts[idx+1:]
-        silver_dir = os.path.join(silver_root, os.path.dirname(os.path.join(*relative)))
+    if bronze_root is not None:
+        # Modo local: replica a estrutura relativa à raiz Bronze sem exigir
+        # que a pasta se chame literalmente '01-bronze'.
+        relative = os.path.relpath(bronze_components_path, bronze_root)
+        if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+            raise ValueError('O arquivo Bronze precisa estar dentro de bronze_root.')
+        silver_dir = os.path.join(silver_root, os.path.dirname(relative))
     else:
-        silver_dir = os.path.join(silver_root)
+        # Compatibilidade com a execução da Lambda, que recebe a chave S3
+        # materializada com o prefixo 01-bronze.
+        norm = os.path.normpath(bronze_components_path)
+        parts = norm.replace('\\\\', '/').split('/')
+        if '01-bronze' in parts:
+            idx = parts.index('01-bronze')
+            relative = parts[idx+1:]
+            silver_dir = os.path.join(silver_root, os.path.dirname(os.path.join(*relative)))
+        else:
+            silver_dir = os.path.join(silver_root)
     os.makedirs(silver_dir, exist_ok=True)
 
     # Use the same filename base as the bronze file so the silver path
