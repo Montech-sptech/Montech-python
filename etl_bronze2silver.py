@@ -224,7 +224,7 @@ def bronze_to_silver(
         # Compatibilidade com a execução da Lambda, que recebe a chave S3
         # materializada com o prefixo 01-bronze.
         norm = os.path.normpath(bronze_components_path)
-        parts = norm.replace('\\\\', '/').split('/')
+        parts = norm.replace('\\', '/').split('/')
         if '01-bronze' in parts:
             idx = parts.index('01-bronze')
             relative = parts[idx+1:]
