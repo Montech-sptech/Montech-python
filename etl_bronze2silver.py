@@ -93,7 +93,12 @@ def tratar_coluna(nome, series, expected_records=6):
     return resultado
 
 
-def bronze_to_silver(\n    bronze_components_path: str,\n    silver_root: str,\n    expected_records: int = 6,\n    bronze_root: str = None,\n):
+def bronze_to_silver(
+    bronze_components_path: str,
+    silver_root: str,
+    expected_records: int = 6,
+    bronze_root: str = None,
+):
     """
     Lê um arquivo components do bronze (CSV) e gera um arquivo silver limpo.
 
