@@ -2,11 +2,15 @@ import argparse
 import calendar
 import csv
 import json
+import os
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
+
+import mysql.connector
+from dotenv import load_dotenv
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -23,6 +27,15 @@ SERVICOS = {
 }
 
 URL_AWESOMEAPI_USDBRL = "https://economia.awesomeapi.com.br/json/last/USD-BRL"
+
+SQL_ORCAMENTO_AEROPORTO = """
+    SELECT a.fkEmpresa AS idEmpresa, a.idAeroporto, a.gastoVariavelPretendido
+    FROM aeroporto a
+    WHERE a.statusAtividade = 1
+      AND a.gastoVariavelPretendido IS NOT NULL
+"""
+
+load_dotenv()
 
 
 def para_float_positivo(valor: str | None) -> float | None:
@@ -68,6 +81,50 @@ def em_brl(valor_usd: float | None, cotacao_usd_brl: float) -> float | None:
     if valor_usd is None:
         return None
     return round(valor_usd * cotacao_usd_brl, 2)
+
+
+def conectar_banco():
+    try:
+        return mysql.connector.connect(
+            host=os.getenv("DB_HOST"),
+            user=os.getenv("DB_USER"),
+            password=os.getenv("DB_PASSWORD"),
+            database=os.getenv("DB_NAME"),
+            port=os.getenv("DB_PORT"),
+        )
+    except mysql.connector.Error as erro:
+        print(f"Aviso: nao foi possivel conectar ao MySQL para buscar gastoVariavelPretendido ({erro}).")
+        return None
+
+
+def carregar_orcamento_mensal_por_aeroporto_brl() -> dict[tuple[int, int], float]:
+    conexao = conectar_banco()
+    if conexao is None:
+        return {}
+
+    cursor = None
+    try:
+        cursor = conexao.cursor()
+        cursor.execute(SQL_ORCAMENTO_AEROPORTO)
+        linhas = cursor.fetchall()
+        orcamentos: dict[tuple[int, int], float] = {}
+        for id_empresa, id_aeroporto, gasto_variavel_pretendido in linhas:
+            if gasto_variavel_pretendido is None:
+                continue
+            valor = para_float_positivo(str(gasto_variavel_pretendido))
+            if valor is None:
+                continue
+            orcamentos[(int(id_empresa), int(id_aeroporto))] = round(valor, 2)
+
+        print(f"Orcamentos carregados do banco: aeroportos={len(orcamentos)}")
+        return orcamentos
+    except mysql.connector.Error as erro:
+        print(f"Aviso: erro ao consultar gastoVariavelPretendido ({erro}).")
+        return {}
+    finally:
+        if cursor is not None:
+            cursor.close()
+        conexao.close()
 
 
 def mes_anterior(ano: int, mes: int) -> tuple[int, int]:
@@ -149,6 +206,7 @@ def construir_json_aeroporto_mes(
     aws_por_dia_aeroporto: dict[tuple[int, int, int, int, int], dict[str, float]],
     metadados_aeroporto: dict[tuple[int, int], dict[str, str]],
     usd_brl: float,
+    orcamento_por_aeroporto_brl: dict[tuple[int, int], float],
     orcamento_total_mensal_usd: float,
     primeiro_mes: tuple[int, int],
     qtd_aeroportos_ativos: int,
@@ -190,8 +248,14 @@ def construir_json_aeroporto_mes(
     gasto_medio_diario = round((gasto_mes / dias_decorridos), 2) if dias_decorridos > 0 else 0.0
     projecao_fechamento = gasto_mes if mes_fechado else round(gasto_mes + (gasto_medio_diario * dias_restantes), 2)
 
-    share_orcamento = 1.0 / max(qtd_aeroportos_ativos, 1)
-    orcamento_mensal = round(orcamento_total_mensal_usd * share_orcamento, 2)
+    orcamento_mensal_brl_db = orcamento_por_aeroporto_brl.get((id_empresa, id_aeroporto))
+    if orcamento_mensal_brl_db is not None and orcamento_mensal_brl_db > 0 and usd_brl > 0:
+        orcamento_mensal_brl = round(orcamento_mensal_brl_db, 2)
+        orcamento_mensal = round(orcamento_mensal_brl / usd_brl, 4)
+    else:
+        share_orcamento = 1.0 / max(qtd_aeroportos_ativos, 1)
+        orcamento_mensal = round(orcamento_total_mensal_usd * share_orcamento, 2)
+        orcamento_mensal_brl = em_brl(orcamento_mensal, usd_brl) or 0.0
 
     orcamento_consumido_pct = round((gasto_mes / orcamento_mensal) * 100.0, 1) if orcamento_mensal > 0 else 0.0
     projecao_consumo_pct = round((projecao_fechamento / orcamento_mensal) * 100.0, 1) if orcamento_mensal > 0 else 0.0
@@ -321,7 +385,7 @@ def construir_json_aeroporto_mes(
         "dias_decorridos": dias_decorridos,
         "dias_restantes": dias_restantes,
         "pct_mes_decorrido": pct_mes_decorrido,
-        "orcamento_mensal_brl": em_brl(orcamento_mensal, usd_brl),
+        "orcamento_mensal_brl": orcamento_mensal_brl,
         "gasto_mes_brl": em_brl(gasto_mes, usd_brl),
         "orcamento_consumido_pct": orcamento_consumido_pct,
         "projecao_fechamento_brl": em_brl(projecao_fechamento, usd_brl),
@@ -347,6 +411,7 @@ def processar_todos(
     orcamento_total_mensal_usd: float,
 ) -> None:
     aws_por_dia_aeroporto, aeroportos_por_mes, metadados_aeroporto = carregar_silver()
+    orcamento_por_aeroporto_brl = carregar_orcamento_mensal_por_aeroporto_brl()
 
     if not aeroportos_por_mes:
         print(f"Nenhum arquivo encontrado em: {PASTA_SILVER}/<idEmpresa>/<idAeroporto>/awsCustoDiario_YYYY-MM.csv")
@@ -367,6 +432,7 @@ def processar_todos(
                 aws_por_dia_aeroporto=aws_por_dia_aeroporto,
                 metadados_aeroporto=metadados_aeroporto,
                 usd_brl=usd_brl,
+                orcamento_por_aeroporto_brl=orcamento_por_aeroporto_brl,
                 orcamento_total_mensal_usd=orcamento_total_mensal_usd,
                 primeiro_mes=primeiro_mes,
                 qtd_aeroportos_ativos=qtd_aeroportos_ativos,
@@ -387,7 +453,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "ETL financeiro silver->gold lendo 02-silver/<idEmpresa>/<idAeroporto>/awsCustoDiario_YYYY-MM.csv "
-            "e gerando 03-gold/<idEmpresa>/<idAeroporto>/YYYY-MM.json."
+            "e gerando 03-gold/<idEmpresa>/<idAeroporto>/YYYY-MM.json com orcamento por aeroporto "
+            "buscado no MySQL via .env (gastoVariavelPretendido)."
         )
     )
     parser.add_argument("--usdBrlFallback", type=float, default=5.40)
