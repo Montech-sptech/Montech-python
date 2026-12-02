@@ -9,6 +9,8 @@ import json
 from datetime import datetime, timezone
 import pandas as pd
 import math
+import pytz
+import numpy as np
 
 
 def silver_to_gold_components(silver_components_path: str) -> dict:
@@ -93,7 +95,6 @@ def _to_epoch_ms_utc(ts: pd.Timestamp) -> int:
     # ts is timezone-aware or naive in local Sao_Paulo; ensure UTC epoch ms
     if ts.tzinfo is None:
         # assume America/Sao_Paulo local naive
-        import pytz
         tz = pytz.timezone('America/Sao_Paulo')
         ts = tz.localize(ts)
     ts_utc = ts.tz_convert(timezone.utc)
@@ -109,7 +110,6 @@ def parse_silver_csv(path: str) -> pd.DataFrame:
         raise ValueError('TimeStamp missing')
     # parse as naive then localize to America/Sao_Paulo
     df['TimeStamp'] = pd.to_datetime(df['TimeStamp'], format="%Y-%m-%d %H:%M:%S", errors='coerce')
-    import pytz
     tz = pytz.timezone('America/Sao_Paulo')
     df['TimeStamp'] = df['TimeStamp'].dt.tz_localize(tz)
     return df
@@ -142,7 +142,6 @@ def series_for_day(df: pd.DataFrame, aeroporto: int, servidor: str, date_local: 
         df['TimeStamp'] = df['TimeStamp'].dt.tz_localize('America/Sao_Paulo')
 
     # day start in local tz
-    import pytz
     tz = pytz.timezone('America/Sao_Paulo')
     day_local = pd.Timestamp(date_local, tz=tz)
     day_start_local = day_local.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -158,7 +157,12 @@ def series_for_day(df: pd.DataFrame, aeroporto: int, servidor: str, date_local: 
     df = df.copy()
     # timestamps in UTC epoch ms
     # use astype to get int64 representation safely
-    df['ts_utc_ms'] = (df['TimeStamp'].dt.tz_convert(timezone.utc).astype('int64') // 1_000_000)
+    df['ts_utc_ms'] = (
+    df['TimeStamp']
+    .dt.tz_convert(timezone.utc)
+    .dt.as_unit('ms')
+    .astype('int64')
+)
     df['pos'] = ((df['ts_utc_ms'] - inicio_ms) // passo).astype('Int64')
 
     max_pos = -1
@@ -211,7 +215,6 @@ def series_for_day(df: pd.DataFrame, aeroporto: int, servidor: str, date_local: 
 
 def _compute_window_stats(values):
     # values: list of floats (non-empty)
-    import numpy as np
     arr = np.array(values, dtype=float)
     # try numpy.percentile with method compatibility
     try:
@@ -329,6 +332,116 @@ def atual_from_df(df: pd.DataFrame) -> dict:
     return out
 
 
+def java_alertas_from_df(df: pd.DataFrame, token: str) -> dict:
+    """Gera o objeto destinado ao serviço Java com os valores do último minuto.
+
+    - Usa a mesma janela do atual_from_df (últimos 60s antes de last_ts).
+    - Para cada coluna presente no silver (exceto metadados e colunas _imputed/_imputed_method)
+      inclui uma chave em 'valores'. Se a coluna existir mas todas as leituras forem NaN,
+      inclui a chave com valor None (null no JSON). Se a coluna não existir, não inclui.
+    - Para contadores brutos (Disco_Read_Bytes, Disco_Write_Bytes, Rede_Bytes_*, Swap_*)
+      não inclui-os; em vez disso, se existirem colunas de taxa *_MB_s, elas aparecem.
+    - A lista 'imputados' contém as chaves cujo respectivo campo '<col>_imputed' teve
+      qualquer ocorrência verdadeira na janela do último minuto.
+    """
+    # garante tz-aware
+    if df['TimeStamp'].dt.tz is None:
+        df = df.copy()
+        df['TimeStamp'] = df['TimeStamp'].dt.tz_localize('America/Sao_Paulo')
+
+    last_ts = df['TimeStamp'].max()
+    ate_ms = int(last_ts.tz_convert(timezone.utc).timestamp() * 1000)
+
+    window_start = last_ts - pd.Timedelta(milliseconds=60000) + pd.Timedelta(seconds=0)
+    window_df = df[df['TimeStamp'] > window_start]
+
+    # valores de metadata a partir da última linha
+    last_row = df.loc[df['TimeStamp'].idxmax()]
+
+    leituras = None
+    if 'original_records' in df.columns:
+        try:
+            leituras = int(last_row.get('original_records'))
+        except Exception:
+            leituras = None
+
+    parcial = False
+    if 'partial_minute' in df.columns:
+        p = last_row.get('partial_minute')
+        if isinstance(p, str):
+            parcial = p.lower() in ('1', 'true', 't', 'yes')
+        else:
+            parcial = bool(p)
+
+    exclude = {'TimeStamp', 'IdAeroporto', 'original_records', 'partial_minute'}
+    valores = {}
+    imputados = []
+
+    # raw counters que não devem aparecer
+    raw_counters = {
+        'Disco_Read_Bytes', 'Disco_Write_Bytes',
+        'Rede_Bytes_Enviados', 'Rede_Bytes_Recebidos',
+        'Swap_In', 'Swap_Out'
+    }
+
+    for col in df.columns:
+        if col in exclude:
+            continue
+        if col.endswith('_imputed') or col.endswith('_imputed_method'):
+            continue
+        if col in raw_counters:
+            continue
+
+        # se a coluna existe no silver, devemos incluir (mesmo que todas vazias)
+        ser_window = None
+        if col in window_df.columns:
+            ser_window = pd.to_numeric(window_df[col], errors='coerce')
+
+        val = None
+        # só calcula média se houver algum valor não-nulo para evitar warnings
+        if ser_window is not None and ser_window.dropna().size > 0:
+            meanv = float(ser_window.dropna().mean())
+            val = round(meanv, 4)
+        else:
+            # tentar último valor não-nulo do dataframe completo
+            try:
+                last_nonnull = df[col].dropna()
+                if not last_nonnull.empty:
+                    v = last_nonnull.iloc[-1]
+                    try:
+                        val = float(v)
+                    except Exception:
+                        val = v
+                else:
+                    val = None
+            except Exception:
+                val = None
+
+        valores[col] = val
+
+        # checa imputado: procura coluna '<col>_imputed' na janela
+        imp_col = f"{col}_imputed"
+        if imp_col in window_df.columns:
+            try:
+                ser_imp = pd.to_numeric(window_df[imp_col], errors='coerce').fillna(0).astype(int)
+                if ser_imp.gt(0).any():
+                    imputados.append(col)
+            except Exception:
+                pass
+
+    out = {
+        'versao': 1,
+        'token': str(token),
+        'ate': ate_ms,
+        'leituras': leituras if leituras is not None else None,
+        'parcial': bool(parcial),
+        'valores': valores,
+        'imputados': imputados,
+    }
+
+    return out
+
+
 def processos_from_list(processes: list) -> dict:
     """Dado uma lista de processos (lista de dicts), retorna o objeto a ser salvo
     em gold/processos com capturadoEm e até 20 processos por CPU desc.
@@ -354,7 +467,6 @@ def processos_from_list(processes: list) -> dict:
     if valid_times:
         captured = valid_times[-1]
         if captured.tzinfo is None:
-            import pytz
             captured = captured.tz_localize('America/Sao_Paulo')
         captured_ms = int(captured.tz_convert(timezone.utc).timestamp() * 1000)
     else:
@@ -363,15 +475,35 @@ def processos_from_list(processes: list) -> dict:
     # normalize fields and sort by cpu descending
     norm = []
     for p in processes:
+        raw_pid = p.get('pid') if p.get('pid') not in (None, '') else p.get('PID')
+        raw_nome = p.get('nome') if p.get('nome') not in (None, '') else p.get('Nome')
+        raw_cpu = p.get('cpu') if p.get('cpu') not in (None, '') else (
+            p.get('cpu_pct') if p.get('cpu_pct') not in (None, '') else p.get('CPU')
+        )
+        raw_mem = p.get('mem') if p.get('mem') not in (None, '') else (
+            p.get('mem_pct') if p.get('mem_pct') not in (None, '') else p.get('RAM')
+        )
+        raw_status = p.get('status') if p.get('status') not in (None, '') else p.get('Status')
+
+        pid_val = int(float(raw_pid)) if raw_pid not in (None, '') else None
+        nome_val = str(raw_nome).strip() if raw_nome not in (None, '') else None
+        if not nome_val or pid_val in (None, 0):
+            continue
+
+        cpu_val = float(raw_cpu) if raw_cpu not in (None, '') else 0.0
+        mem_val = float(raw_mem) if raw_mem not in (None, '') else 0.0
+
         entry = {}
-        entry['pid'] = int(p.get('pid')) if p.get('pid') not in (None, '') else None
-        entry['nome'] = p.get('nome')
+        entry['pid'] = pid_val
+        entry['nome'] = nome_val
         entry['usuario'] = p.get('usuario') if 'usuario' in p else None
-        entry['cpu'] = float(p.get('cpu')) if p.get('cpu') not in (None, '') else None
-        entry['mem'] = float(p.get('mem')) if p.get('mem') not in (None, '') else None
+        entry['cpu'] = cpu_val
+        entry['cpu_pct'] = cpu_val
+        entry['mem'] = mem_val
+        entry['mem_pct'] = mem_val
         entry['redeKBs'] = float(p.get('redeKBs')) if p.get('redeKBs') not in (None, '') else None
         entry['swapMB'] = float(p.get('swapMB')) if p.get('swapMB') not in (None, '') else None
-        entry['status'] = p.get('status') if 'status' in p else None
+        entry['status'] = raw_status
         norm.append(entry)
 
     norm_sorted = sorted(norm, key=lambda x: (-(x['cpu'] or 0)))[:20]

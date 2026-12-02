@@ -44,7 +44,7 @@ load_dotenv()
 # URL da Lambda (Function URL) que recebe os CSVs e grava no S3.
 # PREENCHER com a URL real, por exemplo:
 # "https://xxxxxxxx.lambda-url.us-east-1.on.aws/"
-URL_LAMBDA = "https://cc5s6yslccspfwzuegguan6u4i0jcrza.lambda-url.us-east-1.on.aws/"
+URL_LAMBDA = os.getenv("URL_LAMBDA", "https://jgx4vsd6qcxbqqtxhw5zx5rcma0ustkp.lambda-url.us-east-1.on.aws/")
 
 # Tempo máximo (segundos) de espera pela resposta da Lambda.
 TIMEOUT_LAMBDA_SEGUNDOS = 30
@@ -70,12 +70,52 @@ AMOSTRAS_POR_REGISTRO = max(1, INTERVALO_REGISTRO_SEGUNDOS // INTERVALO_AMOSTRA_
 DISCO_RAIZ = "C:\\" if os.name == "nt" else "/"
 
 def lerTemperaturaWindowsWMI():
-    # Alternativa simples (sem DLL): pergunta ao Windows via WMI/PowerShell.
-    # Limitações: costuma exigir terminal como Administrador e nem toda máquina
-    # expõe esse sensor (é a "zona térmica" ACPI, não o núcleo da CPU).
+    # 1) Tenta ler do Remote Web Server do LibreHardwareMonitor (http://localhost:8085/data.json)
+    try:
+        import json as _json
+        with urllib.request.urlopen("http://localhost:8085/data.json", timeout=1.5) as resp:
+            data = _json.loads(resp.read().decode("utf-8"))
+        temps_http = []
+
+        def _walk(node, in_cpu=False):
+            text = str(node.get("Text", ""))
+            now_cpu = in_cpu or ("Intel" in text or "AMD" in text or "Ryzen" in text or "Core" in text and "CPU" in text)
+            val = str(node.get("Value", ""))
+            if now_cpu and ("°C" in val or "C" in val) and any(k in text for k in ("Core", "Package", "CPU", "Tctl", "Tdie")):
+                num_str = val.split("°")[0].replace(",", ".").strip()
+                try:
+                    c = float(num_str)
+                    if 5 < c < 150:
+                        temps_http.append(c)
+                except ValueError:
+                    pass
+            for ch in node.get("Children", []) or []:
+                _walk(ch, now_cpu)
+
+        _walk(data)
+        if temps_http:
+            return round(max(temps_http), 1)
+    except Exception:
+        pass
+
+    # 2) Tenta LibreHardwareMonitor / OpenHardwareMonitor via WMI (rodando como Admin)
+    # e faz fallback para MSAcpi_ThermalZoneTemperature (root/wmi).
     comando = (
-        "Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature "
-        "| ForEach-Object { $_.CurrentTemperature }"
+        "$t = @(); "
+        "foreach ($ns in @('root/LibreHardwareMonitor','root/OpenHardwareMonitor')) { "
+        "  try { "
+        "    $s = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction Stop | "
+        "      Where-Object { $_.SensorType -eq 'Temperature' -and $_.Name -match 'CPU|Core|Package|Tctl|Tdie' -and $_.Value -gt 5 -and $_.Value -lt 150 }; "
+        "    if ($s) { $t += ($s | ForEach-Object { [double]$_.Value }) } "
+        "  } catch {} "
+        "}; "
+        "if (-not $t) { "
+        "  try { "
+        "    Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction Stop | "
+        "      ForEach-Object { $c = ([double]$_.CurrentTemperature) / 10 - 273.15; if ($c -gt 5 -and $c -lt 150) { $t += $c } } "
+        "  } catch {} "
+        "}; "
+        "$t"
     )
     try:
         saida = subprocess.run(
@@ -86,16 +126,15 @@ def lerTemperaturaWindowsWMI():
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ).stdout
     except (Exception, KeyboardInterrupt):
-        # inclui KeyboardInterrupt porque communicate pode levantar durante wait
         return None
 
     temperaturas = []
     for linha in saida.split():
         try:
-            celsius = float(linha) / 10 - 273.15   # vem em décimos de Kelvin
+            celsius = float(linha.replace(",", "."))
         except ValueError:
             continue
-        if 5 < celsius < 150:                      # descarta valores falsos/fixos (ex.: 2732 = 0 °C)
+        if 5 < celsius < 150:
             temperaturas.append(celsius)
 
     return round(max(temperaturas), 1) if temperaturas else None
@@ -142,7 +181,7 @@ def lerTemperaturaCPU():
 COLETORES = {
     "UsoCPU_Geral":           lambda: psutil.cpu_percent(interval=1),
     "UsoRAM":                 lambda: psutil.virtual_memory().percent,
-    "Swap_In":                lambda: psutil.swap_memory().sin,
+    "Swap_In":                lambda: psutil.swap_memory().percent if os.name == "nt" else psutil.swap_memory().sin,
     "Swap_Out":               lambda: psutil.swap_memory().sout,
     "UsoDisco":               lambda: psutil.disk_usage(DISCO_RAIZ).percent,
     "Disco_Read_Bytes":       lambda: psutil.disk_io_counters().read_bytes,
