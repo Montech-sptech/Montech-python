@@ -21,6 +21,8 @@ GerarFinanceiro/diario.md
 
 # Cache Python
 __pycache__/
+.env
+GerarFinanceiro/doc/exemplo_gold.json
 *.pyc
 .pytest_cache/
 
