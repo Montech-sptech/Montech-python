@@ -1,7 +1,6 @@
 import os
 import json
 import pandas as pd
-import tempfile
 
 from etl_bronze2silver import bronze_to_silver
 

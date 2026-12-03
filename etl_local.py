@@ -2,18 +2,24 @@
 Execução local da ETL Montech.
 
 Reutiliza as mesmas transformações usadas pelas Lambdas, mas lê e grava
-diretamente nas pastas bronze/, silver/ e gold/, sem AWS ou MySQL.
+diretamente nas pastas bronze/, silver/ e gold/. Não usa AWS; consulta o
+MySQL somente para obter a referência de servidores e componentes ativos.
 """
 
 import argparse
 import json
 import math
+import os
+import tempfile
 from collections import defaultdict
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
+from dotenv import load_dotenv
 
 from etl_bronze2silver import bronze_to_silver
+from etl_chamados_local import tratar_chamados_bronze_local
 from etl_silver2gold import (
     atual_from_df,
     diagnostico_from_series,
@@ -22,9 +28,38 @@ from etl_silver2gold import (
     processos_from_list,
     series_for_day,
 )
+from simular_java_local import (
+    COLUNAS_REFERENCIA,
+    configuracao_do_ambiente,
+    simular_java_local,
+)
 
 
 PASTA_PROJETO = Path(__file__).resolve().parent
+
+CONSULTA_REFERENCIA_CHAMADOS = """
+SELECT
+    s.token AS token,
+    s.idServidor AS idServidor,
+    s.nomeServidor AS nomeServidor,
+    a.idAeroporto AS idAeroporto,
+    a.nome AS nomeAeroporto,
+    a.codigoAeroporto AS codigoAeroporto,
+    a.fkEmpresa AS idEmpresa,
+    sc.idServidorComponente AS idServidorComponente,
+    c.nomeComponente AS nomeComponente,
+    c.nomeCodigo AS nomeCodigo,
+    c.unidadeMedida AS unidadeMedida,
+    sc.limiteAtencao AS limiteAtencao,
+    sc.limiteCritico AS limiteCritico
+FROM servidor AS s
+INNER JOIN aeroporto AS a ON a.idAeroporto = s.fkAeroporto
+INNER JOIN servidorcomponente AS sc ON sc.fkServidor = s.idServidor
+INNER JOIN componente AS c ON c.idComponente = sc.fkComponente
+WHERE s.statusAtividade = 1
+  AND a.statusAtividade = 1
+ORDER BY s.token, sc.idServidorComponente
+"""
 
 
 def salvar_json(caminho: Path, conteudo: dict) -> None:
@@ -45,14 +80,182 @@ def salvar_json(caminho: Path, conteudo: dict) -> None:
         return valor
 
     caminho.parent.mkdir(parents=True, exist_ok=True)
-    with caminho.open("w", encoding="utf-8") as arquivo:
-        json.dump(
-            normalizar(conteudo),
-            arquivo,
-            ensure_ascii=False,
-            indent=2,
-            allow_nan=False,
+    caminho_temporario = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=caminho.parent,
+            prefix=f".{caminho.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as arquivo:
+            caminho_temporario = Path(arquivo.name)
+            json.dump(
+                normalizar(conteudo),
+                arquivo,
+                ensure_ascii=False,
+                indent=2,
+                allow_nan=False,
+            )
+            arquivo.flush()
+            os.fsync(arquivo.fileno())
+        os.replace(caminho_temporario, caminho)
+        caminho_temporario = None
+    finally:
+        if caminho_temporario is not None and caminho_temporario.exists():
+            caminho_temporario.unlink()
+
+
+def exportar_referencia_chamados(caminho: Path) -> int:
+    """Consulta componentes ativos no MySQL e grava o CSV de referência."""
+    import mysql.connector
+
+    variaveis_obrigatorias = (
+        "DB_HOST",
+        "DB_USER",
+        "DB_PASSWORD",
+        "DB_NAME",
+    )
+    ausentes = [
+        nome for nome in variaveis_obrigatorias
+        if not os.environ.get(nome, "").strip()
+    ]
+    if ausentes:
+        raise ValueError(
+            "Variáveis MySQL ausentes no .env: " + ", ".join(ausentes)
         )
+
+    try:
+        porta = int(os.environ.get("DB_PORT", "3306"))
+    except ValueError as erro:
+        raise ValueError("DB_PORT deve ser um inteiro.") from erro
+    if not 1 <= porta <= 65535:
+        raise ValueError("DB_PORT deve estar entre 1 e 65535.")
+
+    conexao = None
+    try:
+        conexao = mysql.connector.connect(
+            host=os.environ["DB_HOST"].strip(),
+            user=os.environ["DB_USER"].strip(),
+            password=os.environ["DB_PASSWORD"],
+            database=os.environ["DB_NAME"].strip(),
+            port=porta,
+            connection_timeout=10,
+        )
+        cursor = conexao.cursor(dictionary=True)
+        try:
+            cursor.execute(CONSULTA_REFERENCIA_CHAMADOS)
+            registros = cursor.fetchall()
+        finally:
+            cursor.close()
+    except mysql.connector.Error:
+        raise RuntimeError(
+            "Não foi possível consultar os componentes no MySQL. "
+            "Confira DB_HOST, DB_USER, DB_PASSWORD, DB_NAME e a conectividade."
+        ) from None
+    finally:
+        if conexao is not None:
+            conexao.close()
+
+    if not registros:
+        raise ValueError(
+            "A consulta MySQL não encontrou componentes de servidores "
+            "ativos em aeroportos ativos."
+        )
+
+    tabela = pd.DataFrame(registros, columns=COLUNAS_REFERENCIA)
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    caminho_temporario = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=caminho.parent,
+            prefix=f".{caminho.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as arquivo:
+            caminho_temporario = Path(arquivo.name)
+        tabela.to_csv(
+            caminho_temporario,
+            sep=";",
+            index=False,
+            encoding="utf-8",
+        )
+        os.replace(caminho_temporario, caminho)
+        caminho_temporario = None
+    finally:
+        if caminho_temporario is not None and caminho_temporario.exists():
+            caminho_temporario.unlink()
+
+    print(
+        f"[REFERÊNCIA MYSQL] {len(tabela)} componente(s) ativo(s) "
+        f"exportado(s) para {caminho}"
+    )
+    return len(tabela)
+
+
+def _data_iso(nome: str):
+    try:
+        return datetime.strptime(nome, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _limpar_series_antigas(pasta_series: Path, dias: int = 7) -> int:
+    """Mantém as séries dentro da janela dos últimos dias disponíveis."""
+    arquivos_datados = []
+    for arquivo in pasta_series.glob("*.json"):
+        data_arquivo = _data_iso(arquivo.stem)
+        if data_arquivo is not None:
+            arquivos_datados.append((data_arquivo, arquivo))
+
+    if not arquivos_datados:
+        return 0
+
+    data_referencia = max(data for data, _ in arquivos_datados)
+    limite = data_referencia - timedelta(days=dias - 1)
+    removidos = 0
+    for data_arquivo, arquivo in arquivos_datados:
+        if data_arquivo < limite:
+            arquivo.unlink()
+            removidos += 1
+    return removidos
+
+
+def _limpar_historico_java(pasta_historico: Path, dias: int = 90) -> int:
+    """Remove snapshots Java anteriores à janela de datas disponível."""
+    arquivos_datados = []
+    if not pasta_historico.exists():
+        return 0
+
+    for pasta_data in pasta_historico.iterdir():
+        if not pasta_data.is_dir():
+            continue
+        data_arquivo = _data_iso(pasta_data.name)
+        if data_arquivo is None:
+            continue
+        for arquivo in pasta_data.glob("*.json"):
+            arquivos_datados.append((data_arquivo, arquivo, pasta_data))
+
+    if not arquivos_datados:
+        return 0
+
+    data_referencia = max(data for data, _, _ in arquivos_datados)
+    limite = data_referencia - timedelta(days=dias - 1)
+    removidos = 0
+    pastas_antigas = set()
+    for data_arquivo, arquivo, pasta_data in arquivos_datados:
+        if data_arquivo < limite:
+            arquivo.unlink()
+            removidos += 1
+            pastas_antigas.add(pasta_data)
+
+    for pasta_data in pastas_antigas:
+        if not any(pasta_data.iterdir()):
+            pasta_data.rmdir()
+    return removidos
 
 
 def executar_bronze_para_silver(bronze_root: Path, silver_root: Path) -> int:
@@ -123,7 +326,7 @@ def _carregar_processos(silver_root: Path, empresa: str, aeroporto_pasta: str, t
 
 
 def executar_silver_para_gold(silver_root: Path, gold_root: Path) -> int:
-    """Gera os artefatos Gold no mesmo formato lógico produzido pela Lambda."""
+    """Gera artefatos Gold locais e o histórico de snapshots consumido pelo Java."""
     grupos = _agrupar_arquivos_silver(silver_root)
     if not grupos:
         print(f"Nenhum CSV de componentes encontrado em: {silver_root}")
@@ -170,7 +373,7 @@ def executar_silver_para_gold(silver_root: Path, gold_root: Path) -> int:
 
         pasta_base = Path(empresa) / str(aeroporto_id) / token
 
-        # GOLD: séries diárias e diagnóstico consolidado por servidor.
+        # GOLD: séries diárias.
         datas = sorted({
             data.isoformat()
             for data in df["TimeStamp"].dt.tz_convert("America/Sao_Paulo").dt.date
@@ -194,6 +397,9 @@ def executar_silver_para_gold(silver_root: Path, gold_root: Path) -> int:
                 serie,
             )
 
+            # GOLD: diagnóstico atualizado com a última data disponível.
+            if data_local != datas[-1]:
+                continue
             ultima_coleta = df_dia["TimeStamp"].max()
             referencia_ms = int(
                 ultima_coleta.tz_convert("UTC").timestamp() * 1000
@@ -204,14 +410,38 @@ def executar_silver_para_gold(silver_root: Path, gold_root: Path) -> int:
                 diagnostico,
             )
 
-        # GOLD: snapshot atual e payload consumido pelo serviço Java.
+        # GOLD: snapshot atual.
         salvar_json(
             gold_root / "atual" / pasta_base.parent / f"{token}.json",
             atual_from_df(df),
         )
+
+        # O Java recebe um snapshot por minuto no arquivo histórico e mantém
+        # o arquivo fixo como atalho para o snapshot mais recente.
+        snapshots_java = []
+        for _, df_minuto in df.groupby(df["TimeStamp"].dt.floor("min"), sort=True):
+            snapshot = java_alertas_from_df(df_minuto, token)
+            data_local = (
+                df_minuto["TimeStamp"]
+                .max()
+                .tz_convert("America/Sao_Paulo")
+                .date()
+                .isoformat()
+            )
+            salvar_json(
+                gold_root
+                / "java-alertas-historico"
+                / token
+                / data_local
+                / f"{snapshot['ate']}.json",
+                snapshot,
+            )
+            snapshots_java.append(snapshot)
+
+        snapshot_atual = max(snapshots_java, key=lambda item: item["ate"])
         salvar_json(
             gold_root / "java-alertas" / f"{token}.json",
-            java_alertas_from_df(df, token),
+            snapshot_atual,
         )
 
         # GOLD: processos mais recentes do servidor, quando disponíveis.
@@ -224,19 +454,35 @@ def executar_silver_para_gold(silver_root: Path, gold_root: Path) -> int:
                 processos_from_list(processos),
             )
 
+        series_removidas = _limpar_series_antigas(
+            gold_root / "series" / pasta_base,
+        )
+        historico_java_removido = _limpar_historico_java(
+            gold_root / "java-alertas-historico" / token,
+        )
+
         processados += 1
         print(
             f"[SILVER -> GOLD] {empresa}/{aeroporto_pasta}/{token} "
             f"({len(arquivos)} arquivo(s), {len(df)} registro(s))"
         )
+        if series_removidas:
+            print(f"  Séries antigas removidas: {series_removidas}")
+        if historico_java_removido:
+            print(f"  Snapshots Java antigos removidos: {historico_java_removido}")
 
     print(f"Servidores processados para Gold: {processados}/{len(grupos)}")
     return processados
 
 
 def main():
+    load_dotenv(dotenv_path=PASTA_PROJETO / ".env")
+
     parser = argparse.ArgumentParser(
-        description="Executa a ETL Montech localmente, sem AWS ou MySQL."
+        description=(
+            "Executa a ETL Montech localmente, sem AWS; consulta o MySQL "
+            "somente para obter a referência de servidores e componentes."
+        )
     )
     parser.add_argument(
         "--bronze",
@@ -267,6 +513,27 @@ def main():
     bronze_root = args.bronze.resolve()
     silver_root = args.silver.resolve()
     gold_root = args.gold.resolve()
+    caminho_referencia = None
+    config_simulacao = None
+
+    if args.etapa in ("todas", "silver-gold"):
+        caminho_configurado = os.environ.get(
+            "CSV_REFERENCIA_CHAMADOS",
+            "",
+        ).strip()
+        if not caminho_configurado:
+            parser.error(
+                "Defina CSV_REFERENCIA_CHAMADOS no arquivo .env "
+                "para executar a fase local de chamados."
+            )
+        caminho_referencia = Path(caminho_configurado).expanduser()
+        if not caminho_referencia.is_absolute():
+            caminho_referencia = PASTA_PROJETO / caminho_referencia
+        caminho_referencia = caminho_referencia.resolve()
+        try:
+            config_simulacao = configuracao_do_ambiente()
+        except ValueError as erro:
+            parser.error(str(erro))
 
     print("\n========================================")
     print("       ETL MONTECH - MODO LOCAL")
@@ -285,7 +552,32 @@ def main():
         if not silver_root.exists():
             parser.error(f"A pasta Silver não existe: {silver_root}")
         gold_root.mkdir(parents=True, exist_ok=True)
-        executar_silver_para_gold(silver_root, gold_root)
+        servidores_processados = executar_silver_para_gold(
+            silver_root,
+            gold_root,
+        )
+        if servidores_processados:
+            # A referência local é atualizada antes da simulação; os eventos
+            # gerados percorrem Bronze -> Silver -> Gold na mesma execução.
+            try:
+                exportar_referencia_chamados(caminho_referencia)
+            except (RuntimeError, ValueError) as erro:
+                parser.error(str(erro))
+            arquivos_chamados = simular_java_local(
+                gold_root / "java-alertas-historico",
+                caminho_referencia,
+                bronze_root,
+                config_simulacao,
+            )
+            tratar_chamados_bronze_local(
+                arquivos_chamados,
+                silver_root,
+                gold_root,
+            )
+        else:
+            print(
+                "[JAVA SIMULADO] Sem histórico de componentes para processar."
+            )
 
     print("\nETL local finalizada.")
 

@@ -1,17 +1,15 @@
 import os
 import json
 import tempfile
-from io import BytesIO
+from typing import Optional
 from urllib.parse import unquote_plus
 
 import boto3
 
 from etl_bronze2silver import bronze_to_silver
-import json
-import pandas as pd
-import pytz
 
-def _is_chamados_key(key: str, prefixo_brone: str) -> bool:
+
+def _is_chamados_key(key: str, prefixo_bronze: str) -> bool:
     """Detecta se a chave bronze pertence ao fluxo de chamados.
 
     Estrutura esperada: PREFIXO_BRONZE/{empresa}/{aeroporto}/chamados/{token}/{data}/file.json
@@ -19,10 +17,18 @@ def _is_chamados_key(key: str, prefixo_brone: str) -> bool:
     partes = key.split('/')
     if len(partes) < 6:
         return False
-    return partes[0] == prefixo_brone and partes[3] == 'chamados' and key.lower().endswith('.json')
+    return (
+        partes[0] == prefixo_bronze
+        and partes[3] == 'chamados'
+        and key.lower().endswith('.json')
+    )
 
 
-def process_chamado_bronze_local(path_bronze: str, silver_root: str):
+def process_chamado_bronze_local(
+    path_bronze: str,
+    silver_root: str,
+    prefixo_bronze: Optional[str] = None,
+):
     """Lê um arquivo JSON local (bronze) de chamado, valida e grava na pasta silver_root
 
     Retorna (ok: bool, message:str). Não levanta exceções em caso de dados inválidos.
@@ -48,10 +54,6 @@ def process_chamado_bronze_local(path_bronze: str, silver_root: str):
     # required check depending on event
     if None in (versao, evento, chaveJira, token, idEmpresa, idAeroporto, idServidorComponente, nomeCodigo, tipoChamado, dtInicio):
         return False, 'campo obrigatorio ausente'
-
-    # normalize strings
-    def norm_str(s):
-        return s.strip() if isinstance(s, str) else s
 
     obj = {k: (v.strip() if isinstance(v, str) else v) for k, v in obj.items()}
     obj['evento'] = str(obj['evento']).upper()
@@ -85,8 +87,12 @@ def process_chamado_bronze_local(path_bronze: str, silver_root: str):
     # path_bronze expected to have pattern .../chamados/{token}/{data}/{filename}
     parts = os.path.normpath(path_bronze).replace('\\','/').split('/')
     # find index of '01-bronze'
+    prefixo_bronze = prefixo_bronze or os.environ.get(
+        'PREFIXO_BRONZE',
+        '01-bronze',
+    )
     try:
-        idx = parts.index(os.environ.get('PREFIXO_BRONZE', '01-bronze'))
+        idx = parts.index(prefixo_bronze)
     except ValueError:
         idx = 0
     # ensure enough parts
@@ -96,7 +102,6 @@ def process_chamado_bronze_local(path_bronze: str, silver_root: str):
     aeroporto = parts[idx+2]
     chamados_lit = parts[idx+3]
     token_path = parts[idx+4]
-    data = parts[idx+5]
 
     if chamados_lit != 'chamados':
         return False, 'nao é chamado'
@@ -134,8 +139,6 @@ def process_chamado_bronze_local(path_bronze: str, silver_root: str):
 
     # write to silver path: replace prefix
     # compute relative path after PREFIXO_BRONZE
-    rel = '/'.join(parts[idx+1:])
-    dest_key = os.path.join(os.environ.get('PREFIXO_SILVER','02-silver'), rel).replace('\\','/')
     dest_path = os.path.join(silver_root, '/'.join(parts[idx+1:]))
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     with open(dest_path, 'w', encoding='utf-8') as f:
@@ -143,23 +146,36 @@ def process_chamado_bronze_local(path_bronze: str, silver_root: str):
 
     return True, dest_path
 
-s3 = boto3.client('s3')
+s3 = None
+
+
+def _get_s3_client():
+    global s3
+    if s3 is None:
+        s3 = boto3.client('s3')
+    return s3
 
 
 def _upload_file(local_path, bucket, key):
     with open(local_path, 'rb') as f:
-        s3.put_object(Bucket=bucket, Key=key, Body=f.read(), ContentType='application/octet-stream')
+        _get_s3_client().put_object(
+            Bucket=bucket,
+            Key=key,
+            Body=f.read(),
+            ContentType='application/octet-stream',
+        )
 
 
 def identificar_destino(chave):
     partes = chave.split('/')
     if len(partes) < 6 or partes[0] != os.environ.get('PREFIXO_BRONZE', '01-bronze'):
         raise ValueError(f'Caminho fora do padrão: {chave}')
-    _, empresa, aeroporto, token, data = partes[:5]
+    _, empresa, aeroporto, token, _ = partes[:5]
     return empresa, aeroporto, token
 
 
 def lambda_handler(event, context):
+    s3_client = _get_s3_client()
     bucket_env = os.environ['NOME_BUCKET']
     prefixo_silver = os.environ['PREFIXO_SILVER'].strip('/')
 
@@ -174,14 +190,14 @@ def lambda_handler(event, context):
         if bucket != bucket_env:
             raise ValueError('Bucket mismatch')
 
-        empresa, aeroporto, token = identificar_destino(key)
+        identificar_destino(key)
 
         # download bronze object to /tmp, preserving the S3 key path so
         # bronze_to_silver can reconstruct the same prefix structure.
         parts = key.split('/')
         local_br = os.path.join(tempfile.gettempdir(), *parts)
         os.makedirs(os.path.dirname(local_br), exist_ok=True)
-        obj = s3.get_object(Bucket=bucket, Key=key)
+        obj = s3_client.get_object(Bucket=bucket, Key=key)
         with open(local_br, 'wb') as f:
             f.write(obj['Body'].read())
 
@@ -205,7 +221,7 @@ def lambda_handler(event, context):
             out = bronze_to_silver(local_br, silver_root=silver_root)
             # upload produced silver files to S3 under PREFIXO_SILVER
             rel_root = silver_root
-            for k, path in out.items():
+            for path in out.values():
                 if path is None:
                     continue
                 rel = os.path.relpath(path, rel_root).replace('\\', '/')

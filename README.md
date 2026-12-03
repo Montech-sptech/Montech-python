@@ -172,9 +172,9 @@ Para encerrar, use `Ctrl+C`. O script tenta reenviar os arquivos pendentes antes
 
 ---
 
-## Execução local da ETL (sem AWS e sem MySQL)
+## Execução local da ETL (sem AWS; MySQL somente para referência)
 
-O projeto possui um executor local que simula o Data Lake usando pastas do próprio computador. Ele reutiliza as transformações de Bronze -> Silver e Silver -> Gold, sem acessar S3, Lambdas ou banco de dados.
+O projeto possui um executor local que simula o Data Lake usando pastas do próprio computador. Ele reutiliza as transformações de Bronze -> Silver e Silver -> Gold, sem acessar S3 ou Lambdas. Para simular os chamados, consulta somente os dados de servidores, aeroportos e componentes ativos no MySQL; não consulta Jira nem grava dados no banco.
 
 ### Estrutura esperada
 
@@ -223,7 +223,32 @@ Windows, Linux ou macOS:
 python etl_local.py
 ```
 
-O comando executa Bronze -> Silver e depois Silver -> Gold.
+O comando executa Bronze -> Silver, Silver -> Gold, simula localmente os chamados a partir do histórico de `java-alertas` e trata os JSONs gerados por Bronze -> Silver -> Gold, em uma única execução.
+
+Para executar `todas` ou `silver-gold`, configure no `.env` as credenciais de leitura do MySQL e o caminho onde a ETL deve gerar o CSV local de referência. A consulta junta `servidor`, `aeroporto`, `servidorcomponente` e `componente`, filtra servidores e aeroportos ativos, e exporta as colunas:
+
+`token`, `idServidor`, `nomeServidor`, `idAeroporto`, `nomeAeroporto`, `codigoAeroporto`, `idEmpresa`, `idServidorComponente`, `nomeComponente`, `nomeCodigo`, `unidadeMedida`, `limiteAtencao`, `limiteCritico`.
+
+Exemplo de `.env`:
+
+```env
+DB_HOST=localhost
+DB_USER=usuario_leitura
+DB_PASSWORD=senha
+DB_NAME=montech
+DB_PORT=3306
+CSV_REFERENCIA_CHAMADOS=referencia_chamados.csv
+MINUTOS_PARA_ALERTAR=5
+TOLERANCIA_REGISTROS_MS=90000
+FUSO_HORARIO=America/Sao_Paulo
+SIMULAR_FECHAMENTO=false
+FECHAMENTO_MIN_H=2
+FECHAMENTO_MAX_H=5
+SEMENTE_FECHAMENTO=0
+BASE_LINK_JIRA=https://jira-simulado.local
+```
+
+Em cada execução de `todas` ou `silver-gold` que tenha componentes para processar, a ETL atualiza `CSV_REFERENCIA_CHAMADOS` com os dados do MySQL e usa esse arquivo na simulação. O caminho relativo é resolvido a partir da pasta do projeto. Com `SIMULAR_FECHAMENTO=false`, não são gerados eventos FECHADO e cada componente pode gerar no máximo um chamado. Se habilitado, o fechamento é apenas uma simulação determinística local.
 
 Executar somente uma etapa:
 
@@ -231,6 +256,8 @@ Executar somente uma etapa:
 python etl_local.py --etapa bronze-silver
 python etl_local.py --etapa silver-gold
 ```
+
+`bronze-silver` não acessa o MySQL; `silver-gold` precisa das variáveis `DB_*`, pois atualiza a referência antes da simulação de chamados.
 
 Também é possível informar diretórios diferentes:
 
@@ -241,15 +268,31 @@ python etl_local.py --bronze ./bronze --silver ./silver --gold ./gold
 ### Saídas geradas
 
 - `silver/<empresa>/<aeroporto>/<token>/...`: CSV de componentes tratados e JSON de processos.
-- `gold/series/<empresa>/<aeroporto>/<token>/<data>.json`: séries temporais por dia.
+- `gold/series/<empresa>/<aeroporto>/<token>/<data>.json`: séries temporais diárias; após gravar os artefatos do servidor, mantém somente as últimas 7 datas disponíveis.
 - `gold/diagnostico/<empresa>/<aeroporto>/<token>.json`: agregações e estatísticas por resolução.
 - `gold/atual/<empresa>/<aeroporto>/<token>.json`: snapshot mais recente.
-- `gold/java-alertas/<token>.json`: payload de métricas preparado para o serviço Java.
+- `gold/java-alertas/<token>.json`: snapshot mais recente de métricas, mantendo o contrato atual.
+- `gold/java-alertas-historico/<token>/<data-local>/<ate>.json`: um snapshot por minuto para consumo histórico pelo Java; mantém 90 dias de datas disponíveis.
 - `gold/processos/<empresa>/<aeroporto>/<token>.json`: processos mais recentes, quando disponíveis.
+- `referencia_chamados.csv`: dados atuais de servidores e componentes ativos exportados do MySQL para a simulação.
+- `bronze/01-bronze/<empresa>/<aeroporto>/chamados/<token>/<dd-MM-yyyy>/<chaveJira>-<EVENTO>.json`: eventos ABERTO e, se habilitado, FECHADO gerados pelo simulador local.
+- `silver/<empresa>/<aeroporto>/chamados/<token>/...`: eventos validados e normalizados pela etapa local Bronze -> Silver.
+- `gold/chamados/<empresa>/<aeroporto>/<token>/<chaveJira>.json`: registro consolidado, atualizado pela lógica existente de chamados Gold.
+
+O simulador Python lê `java-alertas-historico`, aplica localmente a regra de sustentação de cinco registros e gera os eventos JSON de chamados descritos acima. O tratamento dos eventos reutiliza as etapas locais existentes de Bronze -> Silver -> Gold, incluindo o cálculo de reincidência. O histórico de métricas não é alterado por essa simulação.
+
+A saída é JSON, não CSV; este fluxo local não chama Jira nem gera o CSV de importação do Jira. Antes de cada execução, somente as pastas de saída `chamados/<token>` correspondentes aos tokens do CSV de referência são substituídas.
+
+Para executar os testes focados:
+
+```bash
+python -m pytest tests/test_simular_java_local.py tests/test_etl_chamados_local.py tests/test_etl_local_calls.py tests/test_etl_local_history.py
+```
 
 ### Observações
 
-- A execução local da ETL não precisa de arquivo `.env`, credenciais AWS ou MySQL.
+- A execução de `bronze-silver` não precisa do `.env`; `todas` e `silver-gold` precisam das configurações `DB_*` e não precisam que o CSV de referência já exista.
+- A ETL local não precisa de credenciais AWS e não acessa Jira. A consulta MySQL é somente leitura e usada para gerar a referência local.
 - Para gerar Bronze usando o coletor `Script_Extracao.py`, o coletor continua precisando do MySQL para autenticar o usuário e localizar o servidor. A execução local da ETL começa a partir dos CSVs já existentes na Bronze.
 - A execução AWS existente não foi substituída: `etl_1.py` e as funções Lambda continuam disponíveis.
 - Para testar com segurança, use uma cópia dos CSVs reais em `bronze/`. A ETL não altera os originais.

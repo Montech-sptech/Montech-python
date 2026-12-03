@@ -820,7 +820,6 @@ def main():
             # Alinha o início para que os registros caiam em segundos múltiplos de 10
             # (amostras a cada 5s: 5,15,25... -> registros em 10,20,30...)
             now = datetime.now()
-            sec = now.second + now.microsecond / 1_000_000
             # alvo: próximo instante cujo segundo % 10 == 5
             offset_to_next = ((5 - (int(now.second) % 10)) % 10) - now.microsecond / 1_000_000
             if offset_to_next <= 0:
