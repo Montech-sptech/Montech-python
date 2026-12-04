@@ -161,6 +161,7 @@ def identificar_destino(chave):
 
 def lambda_handler(event, context):
     bucket_env = os.environ['NOME_BUCKET']
+    prefixo_bronze = os.environ.get('PREFIXO_BRONZE', '01-bronze').strip('/')
     prefixo_silver = os.environ['PREFIXO_SILVER'].strip('/')
 
     records = event.get('Records', [])
@@ -174,7 +175,18 @@ def lambda_handler(event, context):
         if bucket != bucket_env:
             raise ValueError('Bucket mismatch')
 
-        empresa, aeroporto, token = identificar_destino(key)
+        partes = key.split('/')
+        if len(partes) < 4 or partes[0] != prefixo_bronze:
+            continue
+
+        # fluxo financeiro roda em Lambda dedicada
+        if partes[3] == 'financeiro':
+            continue
+
+        try:
+            empresa, aeroporto, token = identificar_destino(key)
+        except ValueError:
+            continue
 
         # download bronze object to /tmp, preserving the S3 key path so
         # bronze_to_silver can reconstruct the same prefix structure.

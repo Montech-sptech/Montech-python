@@ -438,7 +438,7 @@ def processar_todos(
                 qtd_aeroportos_ativos=qtd_aeroportos_ativos,
             )
 
-            caminho_saida = PASTA_GOLD / str(id_empresa) / str(id_aeroporto) / f"{ano:04d}-{mes:02d}.json"
+            caminho_saida = PASTA_GOLD / "financeiro" / str(id_empresa) / str(id_aeroporto) / f"{ano:04d}-{mes:02d}.json"
             caminho_saida.parent.mkdir(parents=True, exist_ok=True)
             with caminho_saida.open("w", encoding="utf-8") as arquivo_json:
                 json.dump(json_gold, arquivo_json, ensure_ascii=False, indent=2)
@@ -453,7 +453,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "ETL financeiro silver->gold lendo 02-silver/<idEmpresa>/<idAeroporto>/awsCustoDiario_YYYY-MM.csv "
-            "e gerando 03-gold/<idEmpresa>/<idAeroporto>/YYYY-MM.json com orcamento por aeroporto "
+            "e gerando 03-gold/financeiro/<idEmpresa>/<idAeroporto>/YYYY-MM.json com orcamento por aeroporto "
             "buscado no MySQL via .env (gastoVariavelPretendido)."
         )
     )
