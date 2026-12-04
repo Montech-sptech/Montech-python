@@ -4,6 +4,20 @@ Este repositório tem como fim a organização do backend do projeto, onde utili
 
 ---
 
+## Sumário
+
+1. [Visão geral da extração](#visão-geral-da-extração)
+2. [Pré-requisitos](#pré-requisitos)
+3. [Configuração das bibliotecas](#configuração-das-bibliotecas)
+4. [Configuração do MySQL e da URL da Lambda](#configuração-do-mysql-e-da-url-da-lambda)
+5. [Configuração na AWS (Lambdas, Layer e S3)](#configuração-na-aws-lambdas-layer-e-s3)
+6. [Organização dos arquivos](#organização-dos-arquivos)
+7. [Frequência de coleta](#frequência-de-coleta)
+8. [Inicialização](#inicialização)
+9. [Problemas comuns](#problemas-comuns)
+
+---
+
 ## Visão geral da extração
 
 O `Script_Extracao.py` monitora um servidor 24/7. O fluxo é:
@@ -16,6 +30,24 @@ O `Script_Extracao.py` monitora um servidor 24/7. O fluxo é:
 
 > O script **não** acessa o S3 diretamente. Quem grava no bucket é a Lambda, então não são necessárias credenciais da AWS na máquina que roda a extração.
 
+### Pipeline de dados na AWS
+
+```
+Script_Extracao.py ──POST──► montech-ingest ──► S3 01-bronze/
+                                                   │ (evento ObjectCreated)
+                                                   ▼
+                                         montech-bronze2silver ──► S3 02-silver/
+                                                                      │ (evento ObjectCreated)
+                                                                      ▼
+                                                            montech-silver2gold ──► S3 03-gold/
+```
+
+| Função Lambda | Entrada | Saída | Layer (pandas, numpy, pytz) |
+|---|---|---|---|
+| `montech-ingest` | Requisição HTTP (Function URL) | `01-bronze/` | Não |
+| `montech-bronze2silver` | Evento do S3 em `01-bronze/` | `02-silver/` | Sim |
+| `montech-silver2gold` | Evento do S3 em `02-silver/` | `03-gold/` | Sim |
+
 ---
 
 ## Pré-requisitos
@@ -26,6 +58,7 @@ O `Script_Extracao.py` monitora um servidor 24/7. O fluxo é:
 - URL da função Lambda configurada no script (veja abaixo)
 - Os arquivos `Script_Extracao.py` e `Organizador.py` **na mesma pasta**
 - Windows: terminal executado como **Administrador** (necessário para ler a temperatura da CPU)
+- Para a configuração na AWS: conta AWS com acesso ao console, ao bucket S3 do projeto e a uma máquina EC2 com Docker (usada para gerar a Layer)
 
 ---
 
@@ -60,7 +93,7 @@ O envio à Lambda usa apenas a biblioteca padrão do Python (`urllib`), sem inst
 
 ## Configuração do MySQL e da URL da Lambda
 
-Crie um arquivo `.env` na raiz do projeto, copie e cole o template abaixo e preencha com as suas credenciais (e opcionalmente a URL da sua Lambda):
+Crie um arquivo `.env` na raiz do projeto, copie e cole o template abaixo e preencha com as suas credenciais (e a URL da sua Lambda):
 
 ```env
 DB_HOST=localhost
@@ -70,35 +103,13 @@ DB_NAME=NomeDataBase
 URL_LAMBDA=https://<id-da-funcao>.lambda-url.us-east-1.on.aws/
 ```
 
----
-
-## Configuração da Lambda (envio ao S3)
-
 O `Script_Extracao.py` lê a variável `URL_LAMBDA` do `.env` (caso não esteja definida, usa a URL padrão configurada no topo do script):
 
 ```python
 URL_LAMBDA = os.getenv("URL_LAMBDA", "https://<id-da-funcao>.lambda-url.us-east-1.on.aws/")
 ```
 
-### Como pegar a `URL_LAMBDA` da sua função `montech-ingest`
-
-Se você (ou um colega) criou a própria Lambda na sua conta AWS, pegue a **Function URL** de uma das 3 formas:
-
-1. **Pelo script de deploy (`deploy_lambdas.sh`):** ao final da execução ele imprime `FUNC_URL=https://...lambda-url.us-east-1.on.aws/`.
-2. **Pelo AWS CLI:**
-   ```bash
-   aws lambda get-function-url-config \
-     --region us-east-1 \
-     --function-name montech-ingest \
-     --query FunctionUrl \
-     --output text
-   ```
-3. **Pelo Console da AWS:**
-   - Acesse **AWS Lambda** → **Functions** → **`montech-ingest`**.
-   - Vá em **Configuration** (Configuração) → **Function URL** (URL da função).
-   - Copie o link exibido (formato `https://<id>.lambda-url.us-east-1.on.aws/`).
-
-Depois de copiar, cole no seu `.env` (`URL_LAMBDA=...`, sem espaços no início ou fim). Enquanto `URL_LAMBDA` estiver vazia ou apontando para uma Lambda inexistente, os envios falham com aviso e os CSVs continuam salvos localmente.
+Cole a URL sem espaços no início ou no fim. Enquanto `URL_LAMBDA` estiver vazia ou apontando para uma Lambda inexistente, os envios falham com aviso e os CSVs continuam salvos localmente.
 
 ### Como a Lambda recebe os arquivos
 
@@ -106,13 +117,229 @@ Depois de copiar, cole no seu `.env` (`URL_LAMBDA=...`, sem espaços no início 
 - O caminho do arquivo no S3 vai no query param `filename`, por exemplo:
   `?filename=01-bronze/<empresa>/<aeroporto>/<token>/<DD-MM-AAAA>/<HH>/<token>-AAAA-MM-DD-HH-MM-SS.csv`
 - A Lambda grava o corpo no bucket com essa chave e responde `200`.
-
-### Requisitos da função na AWS
-
-- Role da Lambda com a permissão `s3:PutObject` no bucket do projeto.
-- Function URL criada e com o tipo de autenticação definido (recomendado: não deixar aberta ao público sem proteção).
-- Limite de **6 MB** por requisição. Os arquivos enviados são pequenos (um registro por arquivo), então não chegam perto disso.
+- Limite de **6 MB** por requisição. Os arquivos enviados são pequenos (um registro por arquivo).
 - Recomendado: validar o `filename` na Lambda (aceitar só chaves começando com `01-bronze/` e sem `..`).
+
+---
+
+## Configuração na AWS (Lambdas, Layer e S3)
+
+Região utilizada em todo o projeto: **us-east-1 (N. Virgínia)**.
+Nos nomes abaixo, substitua `SEU_BUCKET` pelo nome do bucket do projeto (exemplo: `montech-datalake-4333`).
+
+Pacote de código: todas as funções usam o mesmo arquivo `functions_lambda.zip`, que contém `lambda_ingest.py`, `lambda_bronze2silver.py`, `lambda_silver2gold.py`, `etl_bronze2silver.py` e `etl_silver2gold.py`.
+
+### Resumo das 3 funções
+
+| Configuração | `montech-ingest` | `montech-bronze2silver` | `montech-silver2gold` |
+|---|---|---|---|
+| Runtime | Python 3.14 | Python 3.14 | Python 3.14 |
+| Arquitetura | x86_64 | x86_64 | x86_64 |
+| Handler | `lambda_ingest.lambda_handler` | `lambda_bronze2silver.lambda_handler` | `lambda_silver2gold.lambda_handler` |
+| Memória | 256 MB | 1024 MB | 1024 MB |
+| Timeout | 30 segundos | 120 segundos | 120 segundos |
+| Layer | Nenhuma (Camadas: 0) | `montech-python-dependencies` (Camadas: 1) | `montech-python-dependencies` (Camadas: 1) |
+| Gatilho | Nenhum (usa Function URL) | S3, prefixo `01-bronze/` | S3, prefixo `02-silver/` |
+| Function URL | Sim | Não | Não |
+| Simultaneidade reservada | Não | Não | 1 |
+
+### Passo 1. Criar a Lambda de ingestão (`montech-ingest`)
+
+Recebe os CSVs enviados pelo `Script_Extracao.py` e grava no S3, na pasta `01-bronze/`.
+
+**Caminho:** Console AWS → **Lambda** → **Funções** → **Criar função**
+
+1. Selecione **Criar do zero**.
+2. **Nome da função:** `montech-ingest`
+3. **Runtime:** Python 3.14
+4. **Arquitetura:** x86_64
+5. Clique em **Criar função**.
+
+**Enviar o código** — Na função: aba **Código** → botão **Carregar de** → **Arquivo .zip** → selecione `functions_lambda.zip` → **Salvar**.
+
+**Configurar o handler** — Na função: aba **Código** → seção **Configurações de runtime** → **Editar** → **Handler:** `lambda_ingest.lambda_handler` → **Salvar**.
+
+**Configurar memória e timeout** — Na função: aba **Configuração** → **Configuração geral** → **Editar**:
+
+| Configuração | Valor |
+|---|---|
+| Memória | 256 MB |
+| Tempo limite (Timeout) | 30 segundos |
+
+**Configurar a variável de ambiente** — Na função: aba **Configuração** → **Variáveis de ambiente** → **Editar** → **Adicionar variável de ambiente**:
+
+| Chave | Valor |
+|---|---|
+| `NOME_BUCKET` | `SEU_BUCKET` |
+
+### Passo 2. Criar a Function URL da `montech-ingest`
+
+A Function URL é o endereço que o `Script_Extracao.py` usa para enviar os arquivos.
+
+**Caminho:** Console AWS → **Lambda** → **Funções** → `montech-ingest` → aba **Configuração** → **URL da função** → **Criar URL da função**
+
+1. **Tipo de autenticação:** `NONE`.
+2. Clique em **Salvar**.
+3. Copie a URL gerada, no formato `https://<id>.lambda-url.us-east-1.on.aws/`. Ela também aparece em **Visão geral da função** → **URL da função**.
+4. Cole a URL na variável `URL_LAMBDA` do `.env` do coletor (veja a seção [Configuração do MySQL e da URL da Lambda](#configuração-do-mysql-e-da-url-da-lambda)).
+
+> Com autenticação `NONE`, o endpoint fica acessível publicamente. O coletor atual não assina requisições AWS. Para produção, adicione um mecanismo de autenticação compatível com o coletor.
+
+### Passo 3. Construir a Layer Python (pandas, numpy e pytz)
+
+A Layer fornece as bibliotecas usadas pelas Lambdas de processamento. Ela é gerada com Docker para ficar compatível com o ambiente Linux da Lambda.
+
+**Onde executar:** terminal da EC2 (com Docker instalado).
+
+1. Crie a pasta de trabalho:
+
+```bash
+mkdir -p ~/montech-lambda-layer/python
+```
+
+2. Instale as bibliotecas dentro da pasta, usando a imagem oficial da Lambda:
+
+```bash
+docker run --rm \
+  -v "$HOME/montech-lambda-layer:/var/task" \
+  public.ecr.aws/lambda/python:3.14 \
+  /bin/sh -c \
+  'python -m pip install pandas numpy pytz -t /var/task/python'
+```
+
+3. Compacte a pasta:
+
+```bash
+cd ~/montech-lambda-layer
+zip -qr montech-pandas-py314.zip python
+```
+
+4. Envie o ZIP para o bucket:
+
+```bash
+aws s3 cp montech-pandas-py314.zip \
+  s3://SEU_BUCKET/dependencias/
+```
+
+5. Crie a Layer.
+
+**Caminho:** Console AWS → **Lambda** → **Camadas** (menu lateral) → **Criar camada**
+
+| Campo | Valor |
+|---|---|
+| Nome | `montech-python-dependencies` |
+| Fazer upload | Arquivo .zip `montech-pandas-py314.zip` (ou o link do objeto no S3, em `dependencias/`) |
+| Runtimes compatíveis | Python 3.14 |
+| Arquiteturas compatíveis | x86_64 |
+
+### Passo 4. Criar a Lambda Bronze → Silver (`montech-bronze2silver`)
+
+Lê os arquivos novos de `01-bronze/`, trata os dados e grava o resultado em `02-silver/`.
+
+**Caminho:** Console AWS → **Lambda** → **Funções** → **Criar função** → **Criar do zero**
+
+1. **Nome da função:** `montech-bronze2silver`
+2. **Runtime:** Python 3.14
+3. **Arquitetura:** x86_64
+4. Clique em **Criar função**.
+
+Configure:
+
+| Onde | Campo | Valor |
+|---|---|---|
+| **Código** → **Carregar de** → **Arquivo .zip** | Arquivo | `functions_lambda.zip` |
+| **Código** → **Configurações de runtime** → **Editar** | Handler | `lambda_bronze2silver.lambda_handler` |
+| **Configuração** → **Configuração geral** → **Editar** | Memória | 1024 MB |
+| **Configuração** → **Configuração geral** → **Editar** | Timeout | 120 segundos |
+
+**Variáveis de ambiente** — **Configuração** → **Variáveis de ambiente** → **Editar**:
+
+| Chave | Valor |
+|---|---|
+| `NOME_BUCKET` | `SEU_BUCKET` |
+| `PREFIXO_BRONZE` | `01-bronze` |
+| `PREFIXO_SILVER` | `02-silver` |
+
+**Anexar a Layer** — Na função: aba **Código** → role até a seção **Camadas** → **Adicionar uma camada** → **Camadas personalizadas** → selecione `montech-python-dependencies` e a versão mais recente → **Adicionar**.
+Ao concluir, o diagrama em **Visão geral da função** mostra **Camadas (1)**.
+
+> O código usa `pandas`, `pytz` e o módulo `etl_bronze2silver.py`. Por isso esta função também precisa da Layer.
+
+### Passo 5. Criar a Lambda Silver → Gold (`montech-silver2gold`)
+
+Lê os arquivos novos de `02-silver/`, consolida os dados e grava o resultado em `03-gold/`.
+
+**Caminho:** Console AWS → **Lambda** → **Funções** → **Criar função** → **Criar do zero**
+
+1. **Nome da função:** `montech-silver2gold`
+2. **Runtime:** Python 3.14
+3. **Arquitetura:** x86_64
+4. Clique em **Criar função**.
+
+Configure:
+
+| Onde | Campo | Valor |
+|---|---|---|
+| **Código** → **Carregar de** → **Arquivo .zip** | Arquivo | `functions_lambda.zip` |
+| **Código** → **Configurações de runtime** → **Editar** | Handler | `lambda_silver2gold.lambda_handler` |
+| **Configuração** → **Configuração geral** → **Editar** | Memória | 1024 MB |
+| **Configuração** → **Configuração geral** → **Editar** | Timeout | 120 segundos |
+
+**Variáveis de ambiente** — **Configuração** → **Variáveis de ambiente** → **Editar**:
+
+| Chave | Valor |
+|---|---|
+| `NOME_BUCKET` | `SEU_BUCKET` |
+| `PREFIXO_SILVER` | `02-silver` |
+| `PREFIXO_GOLD` | `03-gold` |
+
+**Anexar a Layer** — Na função: aba **Código** → seção **Camadas** → **Adicionar uma camada** → **Camadas personalizadas** → `montech-python-dependencies` → **Adicionar**.
+
+**Limitar a simultaneidade** — Na função: aba **Configuração** → **Simultaneidade e limitações de recursos** (Concurrency) → **Editar** → **Reservar simultaneidade** → valor **1** → **Salvar**.
+Isso faz a função processar um arquivo por vez, evitando duas execuções atualizando os arquivos históricos ao mesmo tempo.
+
+### Passo 6. Configurar os eventos do S3
+
+Os eventos ligam o bucket às Lambdas: quando um arquivo novo é criado em uma pasta, a Lambda correspondente é executada.
+
+**Caminho:** Console AWS → **S3** → bucket `SEU_BUCKET` → aba **Propriedades** → **Notificações de eventos** → **Criar notificação de evento**
+
+Crie as duas notificações abaixo.
+
+**Notificação 1: Bronze → Silver**
+
+| Campo | Valor |
+|---|---|
+| Nome do evento | `bronze-to-silver` |
+| Prefixo | `01-bronze/` |
+| Sufixo | Deixe em branco |
+| Tipos de evento | **Todos os eventos de criação de objetos** (`s3:ObjectCreated:*`) |
+| Destino | **Função do Lambda** → `montech-bronze2silver` |
+
+**Notificação 2: Silver → Gold**
+
+| Campo | Valor |
+|---|---|
+| Nome do evento | `silver-to-gold` |
+| Prefixo | `02-silver/` |
+| Sufixo | Deixe em branco |
+| Tipos de evento | **Todos os eventos de criação de objetos** (`s3:ObjectCreated:*`) |
+| Destino | **Função do Lambda** → `montech-silver2gold` |
+
+> Não use filtro de sufixo `.csv`: o Java também envia JSONs de chamados ao Bronze, e as funções diferenciam os arquivos pelo caminho e pela extensão.
+
+### Passo 7. Conferir a configuração
+
+| O que conferir | Onde olhar |
+|---|---|
+| As 3 funções existem | Console AWS → **Lambda** → **Funções** |
+| `montech-ingest` tem URL | **Visão geral da função** → **URL da função** (e **Camadas (0)**) |
+| `montech-bronze2silver` tem gatilho S3 e Layer | **Visão geral da função** (bloco **S3** e **Camadas (1)**) e aba **Configuração** → **Gatilhos** |
+| `montech-silver2gold` tem gatilho S3 e Layer | **Visão geral da função** (bloco **S3** e **Camadas (1)**) e aba **Configuração** → **Gatilhos** |
+| Os arquivos do código estão na função | Aba **Código** → explorador de arquivos: `etl_bronze2silver.py`, `etl_silver2gold.py`, `lambda_bronze2silver.py`, `lambda_ingest.py` e `lambda_silver2gold.py` |
+| Os eventos do S3 existem | **S3** → bucket → **Propriedades** → **Notificações de eventos** |
+
+Ainda não é necessário ter dados históricos no bucket: eles são gerados quando o coletor começa a enviar arquivos.
 
 ---
 
@@ -182,7 +409,9 @@ Para encerrar, use `Ctrl+C`. O script tenta reenviar os arquivos pendentes antes
 | `URL can't contain control characters` | Espaço ou quebra de linha na `URL_LAMBDA` |
 | `URL_LAMBDA não foi configurada` | A constante `URL_LAMBDA` está vazia |
 | `Falha ao enviar ...` | Lambda fora do ar, URL incorreta ou sem rede. O arquivo continua local e é reenviado depois |
-| Resposta HTTP 403 | Function URL com autenticação ou permissão que bloqueia a requisição |
+| Resposta HTTP 403 | Function URL com autenticação que bloqueia a requisição (confira o tipo de autenticação em **Configuração** → **URL da função**) |
+| `No module named 'pandas'` (ou `pytz`) no CloudWatch | Layer `montech-python-dependencies` não anexada à Lambda (**Código** → **Camadas**) |
+| Arquivo chega no `01-bronze/` mas nada aparece no `02-silver/` | Gatilho S3 ausente ou com prefixo errado (**S3** → **Propriedades** → **Notificações de eventos**) |
 | Temperatura da CPU vazia | No Windows, terminal sem permissão de Administrador, ou a máquina não expõe o sensor |
 | `Erro ao conectar ao banco de dados` | Credenciais do `.env` incorretas ou MySQL inacessível |
 | `Servidor sem empresa/aeroporto definido` | O token não tem empresa e aeroporto vinculados no banco |
