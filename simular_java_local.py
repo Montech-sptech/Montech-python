@@ -79,9 +79,6 @@ class ConfiguracaoSimulacao:
     minutos_para_alertar: int = 5
     tolerancia_ms: int = 90_000
     fuso_horario: str = "America/Sao_Paulo"
-    simular_fechamento: bool = False
-    fechamento_min_h: int = 2
-    fechamento_max_h: int = 5
     semente_fechamento: str = "0"
     base_link_jira: str = "https://jira-simulado.local"
 
@@ -119,7 +116,7 @@ class ChamadoSimulado:
     valor_medido: float
     titulo: str
     descricao: str
-    dt_fechamento_programado: Optional[int]
+    dt_fechamento_programado: int
     evoluiu_critico: bool = False
     dt_fim: Optional[int] = None
 
@@ -142,10 +139,6 @@ def configuracao_do_ambiente(
         except ValueError as erro:
             raise ValueError(f"{nome} deve ser um inteiro.") from erro
 
-    fechamento_raw = env.get("SIMULAR_FECHAMENTO", "false").strip().lower()
-    if fechamento_raw not in ("true", "false"):
-        raise ValueError("SIMULAR_FECHAMENTO deve ser true ou false.")
-
     config = ConfiguracaoSimulacao(
         minutos_para_alertar=inteiro("MINUTOS_PARA_ALERTAR", 5),
         tolerancia_ms=inteiro("TOLERANCIA_REGISTROS_MS", 90_000),
@@ -153,9 +146,6 @@ def configuracao_do_ambiente(
             "FUSO_HORARIO",
             "America/Sao_Paulo",
         ).strip(),
-        simular_fechamento=fechamento_raw == "true",
-        fechamento_min_h=inteiro("FECHAMENTO_MIN_H", 2),
-        fechamento_max_h=inteiro("FECHAMENTO_MAX_H", 5),
         semente_fechamento=env.get("SEMENTE_FECHAMENTO", "0"),
         base_link_jira=env.get(
             "BASE_LINK_JIRA",
@@ -166,12 +156,6 @@ def configuracao_do_ambiente(
         raise ValueError("MINUTOS_PARA_ALERTAR deve ser maior que zero.")
     if config.tolerancia_ms < 0:
         raise ValueError("TOLERANCIA_REGISTROS_MS não pode ser negativo.")
-    if config.fechamento_min_h < 0:
-        raise ValueError("FECHAMENTO_MIN_H não pode ser negativo.")
-    if config.fechamento_max_h < config.fechamento_min_h:
-        raise ValueError(
-            "FECHAMENTO_MAX_H deve ser maior ou igual a FECHAMENTO_MIN_H."
-        )
     try:
         ZoneInfo(config.fuso_horario)
     except Exception as erro:
@@ -416,6 +400,45 @@ def _texto_descricao(
     return texto[:255]
 
 
+def _calcular_fechamento(
+    componente: ComponenteReferencia,
+    dt_inicio: int,
+    tipo_chamado: str,
+    config: ConfiguracaoSimulacao,
+) -> int:
+    material_semente = (
+        f"{config.semente_fechamento}:"
+        f"{componente.id_servidor_componente}:{dt_inicio}"
+    ).encode("utf-8")
+    seed = int.from_bytes(
+        hashlib.sha256(material_semente).digest()[:8],
+        "big",
+    )
+    rng = random.Random(seed)
+    minutos = round(rng.triangular(120, 270, 210))
+
+    instante_utc = datetime.fromtimestamp(
+        dt_inicio / 1000,
+        tz=timezone.utc,
+    )
+    inicio_local = instante_utc.astimezone(ZoneInfo(config.fuso_horario))
+
+    if tipo_chamado == "ATENCAO":
+        minutos -= 15
+    elif tipo_chamado == "CRITICO":
+        minutos += 15
+    elif tipo_chamado == "PROGRESSIVO":
+        minutos += 30
+
+    if inicio_local.weekday() >= 5:
+        minutos += 25
+    if not 8 <= inicio_local.hour < 18:
+        minutos += 20
+
+    minutos = min(300, max(120, minutos))
+    return dt_inicio + minutos * 60_000
+
+
 def _novo_chamado(
     componente: ComponenteReferencia,
     severidade: str,
@@ -424,21 +447,12 @@ def _novo_chamado(
     config: ConfiguracaoSimulacao,
 ) -> ChamadoSimulado:
     dt_inicio = (ate // 1000) * 1000
-    fechado_em = None
-    if config.simular_fechamento:
-        material_semente = (
-            f"{config.semente_fechamento}:"
-            f"{componente.id_servidor_componente}:{dt_inicio}"
-        ).encode("utf-8")
-        seed = int.from_bytes(
-            hashlib.sha256(material_semente).digest()[:8],
-            "big",
-        )
-        duracao_horas = random.Random(seed).randint(
-            config.fechamento_min_h,
-            config.fechamento_max_h,
-        )
-        fechado_em = dt_inicio + duracao_horas * 60 * 60 * 1000
+    fechado_em = _calcular_fechamento(
+        componente,
+        dt_inicio,
+        severidade,
+        config,
+    )
 
     prefixo_titulo = (
         "Alerta crítico" if severidade == "CRITICO" else "Atenção"
@@ -548,8 +562,6 @@ def _simular_componente(
         fechou_neste_registro = False
         if (
             chamado_aberto is not None
-            and config.simular_fechamento
-            and chamado_aberto.dt_fechamento_programado is not None
             and ate >= chamado_aberto.dt_fechamento_programado
         ):
             chamado_aberto.dt_fim = (
@@ -570,6 +582,14 @@ def _simular_componente(
                 chamado_aberto.severidade = "CRITICO"
                 chamado_aberto.evoluiu_critico = True
                 chamado_aberto.valor_medido = valor
+                chamado_aberto.dt_fechamento_programado = (
+                    _calcular_fechamento(
+                        chamado_aberto.componente,
+                        chamado_aberto.dt_inicio,
+                        chamado_aberto.tipo_chamado,
+                        config,
+                    )
+                )
                 chamado_aberto.titulo = (
                     f"Alerta crítico - {componente.nome_componente} no "
                     f"servidor {componente.nome_servidor} do aeroporto: "
@@ -591,6 +611,7 @@ def _simular_componente(
             )
 
     if chamado_aberto is not None:
+        chamado_aberto.dt_fim = chamado_aberto.dt_fechamento_programado
         chamados.append(chamado_aberto)
     return chamados
 
@@ -690,16 +711,10 @@ def simular_java_local(
     tokens_ativos = {referencia.token for referencia in referencias}
     historicos = carregar_historicos(pasta_historico, tokens_ativos)
 
-    if config.simular_fechamento:
-        print(
-            "[AVISO] SIMULAR_FECHAMENTO=true: fechamentos são simulados "
-            "deterministicamente; não há Jira envolvido."
-        )
-    else:
-        print(
-            "[AVISO] SIMULAR_FECHAMENTO=false: chamados não são fechados; "
-            "cada componente pode gerar no máximo um chamado."
-        )
+    print(
+        "[AVISO] Cada chamado histórico recebe fechamento determinístico "
+        "entre 2 e 5 horas após o início; não há Jira envolvido."
+    )
 
     # Cada componente é avaliado independentemente; a numeração só ocorre
     # depois para manter chaves estáveis entre execuções idênticas.

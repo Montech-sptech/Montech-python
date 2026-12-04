@@ -225,6 +225,18 @@ python etl_local.py
 
 O comando executa Bronze -> Silver, Silver -> Gold, simula localmente os chamados a partir do histórico de `java-alertas` e trata os JSONs gerados por Bronze -> Silver -> Gold, em uma única execução.
 
+### Gerar histórico sintético
+
+O gerador grava por padrão diretamente em `bronze/` na raiz do projeto. Por exemplo:
+
+```powershell
+python gerar_historico.py --days 1 --end-date 2026-12-01
+```
+
+Isso gera os arquivos da data informada dentro da Bronze existente. Arquivos com o mesmo caminho e nome serão sobrescritos ao gerar novamente o mesmo período.
+
+Os episódios acima dos limites são esparsos: cada métrica alertável tem 25% de chance por dia e não recebe episódios em dias consecutivos. Com 3 servidores e 5 métricas alertáveis por servidor, a média esperada é de aproximadamente 12 episódios em 4 dias; o total real varia conforme a semente.
+
 Para executar `todas` ou `silver-gold`, configure no `.env` as credenciais de leitura do MySQL e o caminho onde a ETL deve gerar o CSV local de referência. A consulta junta `servidor`, `aeroporto`, `servidorcomponente` e `componente`, filtra servidores e aeroportos ativos, e exporta as colunas:
 
 `token`, `idServidor`, `nomeServidor`, `idAeroporto`, `nomeAeroporto`, `codigoAeroporto`, `idEmpresa`, `idServidorComponente`, `nomeComponente`, `nomeCodigo`, `unidadeMedida`, `limiteAtencao`, `limiteCritico`.
@@ -241,14 +253,11 @@ CSV_REFERENCIA_CHAMADOS=referencia_chamados.csv
 MINUTOS_PARA_ALERTAR=5
 TOLERANCIA_REGISTROS_MS=90000
 FUSO_HORARIO=America/Sao_Paulo
-SIMULAR_FECHAMENTO=false
-FECHAMENTO_MIN_H=2
-FECHAMENTO_MAX_H=5
 SEMENTE_FECHAMENTO=0
 BASE_LINK_JIRA=https://jira-simulado.local
 ```
 
-Em cada execução de `todas` ou `silver-gold` que tenha componentes para processar, a ETL atualiza `CSV_REFERENCIA_CHAMADOS` com os dados do MySQL e usa esse arquivo na simulação. O caminho relativo é resolvido a partir da pasta do projeto. Com `SIMULAR_FECHAMENTO=false`, não são gerados eventos FECHADO e cada componente pode gerar no máximo um chamado. Se habilitado, o fechamento é apenas uma simulação determinística local.
+Em cada execução de `todas` ou `silver-gold` que tenha componentes para processar, a ETL atualiza `CSV_REFERENCIA_CHAMADOS` com os dados do MySQL e usa esse arquivo na simulação. O caminho relativo é resolvido a partir da pasta do projeto. Cada chamado histórico gera eventos ABERTO e FECHADO, com duração determinística entre 2 e 5 horas. A duração tem distribuição concentrada perto de 3,5 horas, recebe um ajuste pela severidade e aumenta para inícios fora do horário comercial ou em fins de semana. Esses prazos são dados sintéticos, não tempos reais de resolução.
 
 Executar somente uma etapa:
 
@@ -275,11 +284,11 @@ python etl_local.py --bronze ./bronze --silver ./silver --gold ./gold
 - `gold/java-alertas-historico/<token>/<data-local>/<ate>.json`: um snapshot por minuto para consumo histórico pelo Java; mantém 90 dias de datas disponíveis.
 - `gold/processos/<empresa>/<aeroporto>/<token>.json`: processos mais recentes, quando disponíveis.
 - `referencia_chamados.csv`: dados atuais de servidores e componentes ativos exportados do MySQL para a simulação.
-- `bronze/01-bronze/<empresa>/<aeroporto>/chamados/<token>/<dd-MM-yyyy>/<chaveJira>-<EVENTO>.json`: eventos ABERTO e, se habilitado, FECHADO gerados pelo simulador local.
+- `bronze/01-bronze/<empresa>/<aeroporto>/chamados/<token>/<dd-MM-yyyy>/<chaveJira>-<EVENTO>.json`: eventos ABERTO e FECHADO gerados pelo simulador local.
 - `silver/<empresa>/<aeroporto>/chamados/<token>/...`: eventos validados e normalizados pela etapa local Bronze -> Silver.
 - `gold/chamados/<empresa>/<aeroporto>/<token>/<chaveJira>.json`: registro consolidado, atualizado pela lógica existente de chamados Gold.
 
-O simulador Python lê `java-alertas-historico`, aplica localmente a regra de sustentação de cinco registros e gera os eventos JSON de chamados descritos acima. O tratamento dos eventos reutiliza as etapas locais existentes de Bronze -> Silver -> Gold, incluindo o cálculo de reincidência. O histórico de métricas não é alterado por essa simulação.
+O simulador Python lê `java-alertas-historico`, aplica localmente a regra de sustentação configurada em `MINUTOS_PARA_ALERTAR` (5 registros por padrão) e gera os eventos JSON de chamados descritos acima. O tratamento dos eventos reutiliza as etapas locais existentes de Bronze -> Silver -> Gold, incluindo o cálculo de reincidência. O histórico de métricas não é alterado por essa simulação.
 
 A saída é JSON, não CSV; este fluxo local não chama Jira nem gera o CSV de importação do Jira. Antes de cada execução, somente as pastas de saída `chamados/<token>` correspondentes aos tokens do CSV de referência são substituídas.
 

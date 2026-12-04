@@ -1,7 +1,7 @@
 """Gera histórico sintético de métricas no formato CSV do Script_Extracao.py.
 
 Por padrão, grava localmente em
-<output>/bronze/{idEmpresa}/{idAeroporto}/{token}.
+<project>/bronze/{idEmpresa}/{idAeroporto}/{token}.
 O envio ao S3 é opcional e exige --upload-s3 e confirmação explícita.
 Este gerador produz métricas, não alertas nem chamados.
 """
@@ -39,6 +39,8 @@ INTERVALO_SEGUNDOS = 10
 REGISTROS_POR_MINUTO = 60 // INTERVALO_SEGUNDOS
 MAX_DIAS = 60
 REGIAO_PADRAO = os.getenv("AWS_DEFAULT_REGION", "us-east-1")
+PASTA_PROJETO = Path(__file__).resolve().parent
+PROBABILIDADE_EPISODIO_POR_DIA = 0.25
 
 COMPONENTES_CONHECIDOS = {
     "UsoCPU_Geral",
@@ -288,25 +290,39 @@ def gerar_agenda_episodios(
         return []
 
     total_dias = (fim.date() - inicio.date()).days + 1
-    quantidade = max(2, min(7, total_dias // 9))
     agenda = []
-    for indice in range(quantidade):
-        dia = inicio.date() + timedelta(days=rng.randrange(total_dias))
+    ultimo_dia_com_episodio = None
+    for deslocamento in range(total_dias):
+        dia = inicio.date() + timedelta(days=deslocamento)
+        if (
+            ultimo_dia_com_episodio is not None
+            and (dia - ultimo_dia_com_episodio).days <= 1
+        ):
+            continue
+        if rng.random() >= PROBABILIDADE_EPISODIO_POR_DIA:
+            continue
+
         hora = rng.choice([8, 12, 17, 18, 19, 20, 21])
         minuto = rng.choice([0, 10, 20, 30, 40, 50])
         comeco = datetime.combine(dia, time(hora, minuto))
         if comeco < inicio or comeco > fim:
             continue
+        tipo = rng.choices(
+            ("ATENCAO", "CRITICO", "PROGRESSIVO"),
+            weights=(0.60, 0.25, 0.15),
+            k=1,
+        )[0]
         agenda.append(
             {
                 "inicio": comeco,
                 "duracao_min": rng.randint(12, 32),
-                "tipo": ("ATENCAO", "CRITICO", "PROGRESSIVO")[indice % 3],
+                "tipo": tipo,
                 "atencao": atencao,
                 "critico": critico,
                 "pico": rng.uniform(0.015, 0.06),
             }
         )
+        ultimo_dia_com_episodio = dia
     return agenda
 
 
@@ -558,8 +574,11 @@ def main() -> None:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("./historico_montech"),
-        help="Pasta de saída local.",
+        default=PASTA_PROJETO,
+        help=(
+            "Pasta-raiz da saída; os arquivos ficam em <output>/bronze. "
+            "(padrão: raiz do projeto)."
+        ),
     )
     parser.add_argument("--seed", type=int, default=20261130, help="Semente reproduzível.")
     parser.add_argument(
