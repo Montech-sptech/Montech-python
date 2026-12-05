@@ -6,7 +6,7 @@ responsável). Aqui fornecemos o esqueleto e funções de conversão para uso
 posterior pela Lambda ou testes.
 """
 import json
-from datetime import datetime, timezone
+from datetime import timezone
 import pandas as pd
 import math
 import pytz

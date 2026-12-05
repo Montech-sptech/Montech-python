@@ -1,6 +1,5 @@
 import os
 import json
-from io import BytesIO
 from urllib.parse import unquote_plus
 from datetime import datetime, timedelta
 import pytz
@@ -18,7 +17,14 @@ from etl_silver2gold import (
     java_alertas_from_df,
 )
 
-s3 = boto3.client('s3')
+s3 = None
+
+
+def _get_s3_client():
+    global s3
+    if s3 is None:
+        s3 = boto3.client('s3')
+    return s3
 
 
 def _safe_json_dumps(obj):
@@ -46,9 +52,10 @@ def _is_components_key(key: str) -> bool:
 
 
 def _s3_get_json(bucket, key):
+    s3_client = _get_s3_client()
     try:
-        resp = s3.get_object(Bucket=bucket, Key=key)
-    except s3.exceptions.NoSuchKey:
+        resp = s3_client.get_object(Bucket=bucket, Key=key)
+    except s3_client.exceptions.NoSuchKey:
         return None
     data = resp['Body'].read()
     return json.loads(data.decode('utf-8'))
@@ -56,7 +63,12 @@ def _s3_get_json(bucket, key):
 
 def _s3_put_json(bucket, key, obj):
     body = _safe_json_dumps(obj)
-    s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType='application/json; charset=utf-8')
+    _get_s3_client().put_object(
+        Bucket=bucket,
+        Key=key,
+        Body=body,
+        ContentType='application/json; charset=utf-8',
+    )
 
 
 def process_chamado_silver_local(silver_path: str, silver_root: str, gold_root: str):
@@ -158,6 +170,7 @@ def process_chamado_silver_local(silver_path: str, silver_root: str, gold_root: 
 
 
 def lambda_handler(event, context):
+    s3_client = _get_s3_client()
     bucket_env = os.environ['NOME_BUCKET']
     prefixo_silver = os.environ['PREFIXO_SILVER'].strip('/')
     prefixo_gold = os.environ['PREFIXO_GOLD'].strip('/')
@@ -180,7 +193,7 @@ def lambda_handler(event, context):
             continue
 
         # download silver csv to memory
-        resp = s3.get_object(Bucket=bucket, Key=key)
+        resp = s3_client.get_object(Bucket=bucket, Key=key)
         content = resp['Body'].read()
         # write to temp file-like buffer for parse_silver_csv
         with NamedTemporaryFile(delete=False, suffix='.csv') as tmp:
@@ -224,7 +237,7 @@ def lambda_handler(event, context):
             series_key = f"{prefixo_gold}/series/{empresa}/{aeroporto}/{token}/{date_local}.json"
             existing = None
             try:
-                resp = s3.get_object(Bucket=bucket, Key=series_key)
+                resp = s3_client.get_object(Bucket=bucket, Key=series_key)
             except Exception:
                 existing = None
             else:
@@ -278,7 +291,7 @@ def lambda_handler(event, context):
         # Localiza o JSON de processos correspondente ao CSV de componentes
         proc_key_guess = key.replace('-components.csv', '-processos.json')
         try:
-            resp = s3.get_object(Bucket=bucket, Key=proc_key_guess)
+            resp = s3_client.get_object(Bucket=bucket, Key=proc_key_guess)
         except Exception:
             processes = None
         else:

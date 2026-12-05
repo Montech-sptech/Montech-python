@@ -1,7 +1,6 @@
 import os
 import json
 import pandas as pd
-from datetime import datetime
 
 # Bronze -> Silver ETL
 # Esta implementação lê um CSV de components gerado pelo Script_Extracao
@@ -28,72 +27,12 @@ def detect_type(nome_coluna: str) -> str:
     return "other"
 
 
-def _to_numeric_list(series):
-    vals = []
-    for v in series.tolist():
-        try:
-            if pd.isna(v):
-                vals.append(None)
-            else:
-                vals.append(float(v))
-        except Exception:
-            vals.append(None)
-    return vals
-
-
-def tratar_coluna(nome, series, expected_records=6):
-    tipo = detect_type(nome)
-    valores = _to_numeric_list(series)
-    nao_nulos = [v for v in valores if v is not None]
-
-    resultado = {"value": None, "imputed": False, "method": None}
-
-    if tipo == "gauge" or tipo == "temperature" or tipo == "count":
-        # usa mediana quando possível (robusto a outliers). Se não houver números,
-        # mantém último valor não nulo (se houver) ou None.
-        if nao_nulos:
-            resultado["value"] = float(pd.Series(nao_nulos).median())
-            resultado["imputed"] = False
-            resultado["method"] = "median"
-        else:
-            resultado["value"] = None
-            resultado["imputed"] = True
-            resultado["method"] = "no_values"
-
-    elif tipo == "counter":
-        # contadores acumulativos: calcula delta = last_valid - first_valid
-        first = next((v for v in valores if v is not None), None)
-        last = next((v for v in reversed(valores) if v is not None), None)
-        if first is not None and last is not None:
-            if last >= first:
-                resultado["value"] = float(last - first)
-                resultado["imputed"] = False
-                resultado["method"] = "delta_last_first"
-            else:
-                # possível reset do contador: não tenta adivinhar
-                resultado["value"] = None
-                resultado["imputed"] = True
-                resultado["method"] = "counter_reset"
-        else:
-            resultado["value"] = None
-            resultado["imputed"] = True
-            resultado["method"] = "insufficient"
-
-    else:
-        # default: tenta média numérica, senão último não nulo
-        if nao_nulos:
-            resultado["value"] = float(pd.Series(nao_nulos).mean())
-            resultado["imputed"] = False
-            resultado["method"] = "mean"
-        else:
-            resultado["value"] = None
-            resultado["imputed"] = True
-            resultado["method"] = "no_values"
-
-    return resultado
-
-
-def bronze_to_silver(bronze_components_path: str, silver_root: str, expected_records: int = 6):
+def bronze_to_silver(
+    bronze_components_path: str,
+    silver_root: str,
+    expected_records: int = 6,
+    bronze_root: str = None,
+):
     """
     Lê um arquivo components do bronze (CSV) e gera um arquivo silver limpo.
 
@@ -108,10 +47,6 @@ def bronze_to_silver(bronze_components_path: str, silver_root: str, expected_rec
         raise ValueError('TimeStamp column missing')
     if 'IdAeroporto' not in cols:
         raise ValueError('IdAeroporto column missing')
-
-    # Determina minute target a partir do primeiro timestamp
-    primeiro_ts = df.loc[0, 'TimeStamp']
-    minuto = datetime.strptime(primeiro_ts, "%Y-%m-%d %H:%M:%S").replace(second=0, microsecond=0)
 
     # Agora: mantemos todos os registros do bronze (resolução 10s) no silver,
     # aplicando imputação por coluna quando necessário e calculando taxas
@@ -208,14 +143,24 @@ def bronze_to_silver(bronze_components_path: str, silver_root: str, expected_rec
     df_work['partial_minute'] = len(df_work) < expected_records
 
     # Grava o CSV silver com os mesmos registros (resolução 10s)
-    norm = os.path.normpath(bronze_components_path)
-    parts = norm.replace('\\', '/').split('/')
-    if '01-bronze' in parts:
-        idx = parts.index('01-bronze')
-        relative = parts[idx+1:]
-        silver_dir = os.path.join(silver_root, os.path.dirname(os.path.join(*relative)))
+    if bronze_root is not None:
+        # Modo local: replica a estrutura relativa à raiz Bronze sem exigir
+        # que a pasta se chame literalmente '01-bronze'.
+        relative = os.path.relpath(bronze_components_path, bronze_root)
+        if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+            raise ValueError('O arquivo Bronze precisa estar dentro de bronze_root.')
+        silver_dir = os.path.join(silver_root, os.path.dirname(relative))
     else:
-        silver_dir = os.path.join(silver_root)
+        # Compatibilidade com a execução da Lambda, que recebe a chave S3
+        # materializada com o prefixo 01-bronze.
+        norm = os.path.normpath(bronze_components_path)
+        parts = norm.replace('\\', '/').split('/')
+        if '01-bronze' in parts:
+            idx = parts.index('01-bronze')
+            relative = parts[idx+1:]
+            silver_dir = os.path.join(silver_root, os.path.dirname(os.path.join(*relative)))
+        else:
+            silver_dir = os.path.join(silver_root)
     os.makedirs(silver_dir, exist_ok=True)
 
     # Use the same filename base as the bronze file so the silver path

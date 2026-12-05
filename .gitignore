@@ -15,6 +15,7 @@ GerarFinanceiro/diario.md
 /bronze
 /silver
 /gold
+/referencia_chamados.csv
 
 # Dependências locais da AWS Lambda
 /python/
