@@ -17,9 +17,7 @@ BASE_DIR = Path(__file__).resolve().parent
 PASTA_FINANCEIRO_CSVS = BASE_DIR / "financeiroCSVS"
 PASTA_BRONZE = PASTA_FINANCEIRO_CSVS / "01-bronze"
 
-INTERVALO_GERACAO_SEGUNDOS = 10
-# Versao para rodar de 6 em 6 horas (descomente para usar no lugar de 10s):
-# INTERVALO_GERACAO_SEGUNDOS = int(timedelta(hours=6).total_seconds())
+INTERVALO_GERACAO_SEGUNDOS = int(timedelta(hours=6).total_seconds())
 
 INTERVALO_RECARREGAR_BANCO = timedelta(hours=6)
 
