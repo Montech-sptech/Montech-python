@@ -1,5 +1,6 @@
 import csv
 import os
+import re
 from io import StringIO
 from urllib.parse import unquote_plus
 
@@ -9,6 +10,7 @@ import boto3
 s3 = boto3.client("s3")
 
 VALORES_NULOS = {"", "null", "none", "nan", "n/a", "na", "nil"}
+PADRAO_ARQUIVO_BRONZE = re.compile(r"^awsCusto_(\d{4}-\d{2})-financeiro\.csv$", re.IGNORECASE)
 
 
 def valor_invalido(valor: str | None) -> bool:
@@ -31,12 +33,18 @@ def _parse_financeiro_key(key: str, prefixo_bronze: str) -> tuple[str, str, str]
     id_empresa = partes[1]
     id_aeroporto = partes[2]
     nome_arquivo = partes[-1]
+    if PADRAO_ARQUIVO_BRONZE.match(nome_arquivo) is None:
+        return None
     return id_empresa, id_aeroporto, nome_arquivo
 
 
 def _silver_key(id_empresa: str, id_aeroporto: str, nome_arquivo_bronze: str, prefixo_silver: str) -> str:
-    mes_ref = nome_arquivo_bronze.replace("awsCusto_", "")
-    nome_silver = f"awsCustoDiario_{mes_ref}"
+    match = PADRAO_ARQUIVO_BRONZE.match(nome_arquivo_bronze)
+    if match is None:
+        raise ValueError(f"Nome de arquivo financeiro invalido: {nome_arquivo_bronze}")
+
+    mes_ref = match.group(1)
+    nome_silver = f"awsCustoDiario_{mes_ref}-financeiro.csv"
     return f"{prefixo_silver}/{id_empresa}/{id_aeroporto}/financeiro/{nome_silver}"
 
 

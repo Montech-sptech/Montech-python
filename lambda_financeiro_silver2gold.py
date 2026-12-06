@@ -2,6 +2,7 @@ import calendar
 import csv
 import json
 import os
+import re
 from collections import defaultdict
 from datetime import datetime
 from io import StringIO
@@ -11,15 +12,15 @@ import boto3
 
 from GerarFinanceiro.etl_financeiroSilverToGold import (
     SERVICOS,
-    carregar_orcamento_mensal_por_aeroporto_brl,
     construir_json_aeroporto_mes,
     obter_cotacao_usd_brl_awesomeapi,
-    para_float_positivo,
+    para_float_positivo, 
     parse_timestamp_utc,
 )
 
 
 s3 = boto3.client("s3")
+PADRAO_ARQUIVO_SILVER = re.compile(r"^awsCustoDiario_(\d{4}-\d{2})-financeiro\.csv$", re.IGNORECASE)
 
 
 def _parse_silver_key(key: str, prefixo_silver: str) -> tuple[int, int, int, int] | None:
@@ -30,7 +31,9 @@ def _parse_silver_key(key: str, prefixo_silver: str) -> tuple[int, int, int, int
         return None
     if partes[3] != "financeiro":
         return None
-    if not partes[-1].startswith("awsCustoDiario_") or not partes[-1].lower().endswith(".csv"):
+    nome_arquivo = partes[-1]
+    match = PADRAO_ARQUIVO_SILVER.match(nome_arquivo)
+    if match is None:
         return None
 
     try:
@@ -39,7 +42,7 @@ def _parse_silver_key(key: str, prefixo_silver: str) -> tuple[int, int, int, int
     except ValueError:
         return None
 
-    mes_ref = partes[-1].replace("awsCustoDiario_", "").replace(".csv", "")
+    mes_ref = match.group(1)
     try:
         ano = int(mes_ref[:4])
         mes = int(mes_ref[5:7])
@@ -53,7 +56,7 @@ def _parse_silver_key(key: str, prefixo_silver: str) -> tuple[int, int, int, int
 
 
 def _silver_key(prefixo_silver: str, id_empresa: int, id_aeroporto: int, ano: int, mes: int) -> str:
-    return f"{prefixo_silver}/{id_empresa}/{id_aeroporto}/financeiro/awsCustoDiario_{ano:04d}-{mes:02d}.csv"
+    return f"{prefixo_silver}/{id_empresa}/{id_aeroporto}/financeiro/awsCustoDiario_{ano:04d}-{mes:02d}-financeiro.csv"
 
 
 def _gold_key(prefixo_gold: str, id_empresa: int, id_aeroporto: int, ano: int, mes: int) -> str:
@@ -131,10 +134,8 @@ def lambda_handler(event, context):
     prefixo_silver = os.environ.get("PREFIXO_SILVER", "02-silver").strip("/")
     prefixo_gold = os.environ.get("PREFIXO_GOLD", "03-gold").strip("/")
 
-    orcamento_total_mensal_usd = float(os.environ.get("ORCAMENTO_TOTAL_MENSAL_USD", "2690.0"))
     usd_brl_fallback = float(os.environ.get("USD_BRL_FALLBACK", "5.40"))
     usd_brl = obter_cotacao_usd_brl_awesomeapi(usd_brl_fallback)
-    orcamento_por_aeroporto_brl = carregar_orcamento_mensal_por_aeroporto_brl()
 
     results = []
     for record in event.get("Records", []):
@@ -182,11 +183,19 @@ def lambda_handler(event, context):
             aws_por_dia_aeroporto=aws_por_dia,
             metadados_aeroporto=metadados,
             usd_brl=usd_brl,
-            orcamento_por_aeroporto_brl=orcamento_por_aeroporto_brl,
-            orcamento_total_mensal_usd=orcamento_total_mensal_usd,
+            orcamento_por_aeroporto_brl={},
+            orcamento_total_mensal_usd=0.0,
             primeiro_mes=primeiro_mes,
             qtd_aeroportos_ativos=1,
         )
+
+        for chave in (
+            "orcamento_mensal_brl",
+            "orcamento_consumido_pct",
+            "projecao_consumo_pct",
+            "folga_projetada_brl",
+        ):
+            json_gold.pop(chave, None)
 
         gold_key = _gold_key(prefixo_gold, id_empresa, id_aeroporto, ano, mes)
         s3.put_object(

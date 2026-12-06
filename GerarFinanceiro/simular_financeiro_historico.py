@@ -227,7 +227,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "Gera dados financeiros bronze por aeroporto em "
-            "01-bronze/<idEmpresa>/<idAeroporto>/awsCusto_YYYY-MM.csv "
+            "01-bronze/<idEmpresa>/<idAeroporto>/awsCusto_YYYY-MM-financeiro.csv "
             "de 2026-08-01 ate a ultima janela de 6h no horario de Brasilia."
         )
     )
@@ -268,7 +268,7 @@ def main() -> None:
     for (id_empresa, id_aeroporto, mes_txt), linhas in sorted(saida.items()):
         pasta = PASTA_BRONZE / str(id_empresa) / str(id_aeroporto)
         pasta.mkdir(parents=True, exist_ok=True)
-        arquivo = pasta / f"awsCusto_{mes_txt}.csv"
+        arquivo = pasta / f"awsCusto_{mes_txt}-financeiro.csv"
         escrever_csv(arquivo, COLUNAS_AWS, linhas)
         print(f"Gerado: {arquivo} registros={len(linhas)}")
 

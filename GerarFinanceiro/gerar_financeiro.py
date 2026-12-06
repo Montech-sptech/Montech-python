@@ -349,7 +349,7 @@ def main() -> None:
 
             for (id_empresa, id_aeroporto, mes_txt), linhas in sorted(lotes.items()):
                 pasta = PASTA_BRONZE / str(id_empresa) / str(id_aeroporto)
-                arquivo = pasta / f"awsCusto_{mes_txt}.csv"
+                arquivo = pasta / f"awsCusto_{mes_txt}-financeiro.csv"
                 escrever_linhas_csv(arquivo, COLUNAS_AWS, linhas)
                 chave_s3 = montar_chave_s3_financeiro(id_empresa, id_aeroporto, arquivo.name)
                 enviar_csv_para_lambda(arquivo, chave_s3)
