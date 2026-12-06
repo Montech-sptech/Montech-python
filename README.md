@@ -18,13 +18,11 @@ Este repositório tem como fim a organização do backend do projeto, onde utili
 
 ## Pré-requisitos
 
-- Python 3.9 ou superior
 - Banco MySQL acessível, com as tabelas `usuario`, `servidor`, `componente` e `servidorcomponente`
 - Arquivo `.env` com as credenciais do banco (veja abaixo)
 - URL da função Lambda configurada no script (veja abaixo)
 - Os arquivos `Script_Extracao.py` e `Organizador.py` **na mesma pasta**
 - Windows: terminal executado como **Administrador** (necessário para ler a temperatura da CPU)
-- Para a configuração na AWS: conta AWS com acesso ao console, ao bucket S3 do projeto e a uma máquina EC2 com Docker (usada para gerar a Layer)
 
 ---
 
@@ -82,7 +80,6 @@ Pacote de código: todas as funções usam o mesmo arquivo `functions_lambda.zip
 - `lambda_financeiro_silver2gold.py`
 - `etl_bronze2silver.py`
 - `etl_silver2gold.py`
-- pasta `GerarFinanceiro/` (para import do ETL financeiro Silver->Gold)
 
 ### Passo 1. Criar a Lambda de ingestão (`montech-ingest`)
 
