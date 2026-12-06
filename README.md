@@ -6,59 +6,23 @@ Este repositório tem como fim a organização do backend do projeto, onde utili
 
 ## Sumário
 
-1. [Visão geral da extração](#visão-geral-da-extração)
-2. [Pré-requisitos](#pré-requisitos)
-3. [Configuração das bibliotecas](#configuração-das-bibliotecas)
-4. [Configuração do MySQL e da URL da Lambda](#configuração-do-mysql-e-da-url-da-lambda)
-5. [Configuração na AWS (Lambdas, Layer e S3)](#configuração-na-aws-lambdas-layer-e-s3)
-6. [Organização dos arquivos](#organização-dos-arquivos)
-7. [Frequência de coleta](#frequência-de-coleta)
-8. [Inicialização](#inicialização)
-9. [Problemas comuns](#problemas-comuns)
-
----
-
-## Visão geral da extração
-
-O `Script_Extracao.py` monitora um servidor 24/7. O fluxo é:
-
-1. Conecta ao banco MySQL.
-2. Faz o login do usuário (email e senha).
-3. Pede o **token do servidor** e busca no banco os componentes selecionados para ele.
-4. Em loop, amostra as métricas (CPU, RAM, disco, rede, temperatura, processos...) e grava um registro com a **média das amostras da janela**.
-5. Grava os CSVs localmente e envia os arquivos de cada registro, por requisição HTTP, para a **Lambda**, que salva no S3.
-
-> O script **não** acessa o S3 diretamente. Quem grava no bucket é a Lambda, então não são necessárias credenciais da AWS na máquina que roda a extração.
-
-### Pipeline de dados na AWS
-
-```
-Script_Extracao.py ──POST──► montech-ingest ──► S3 01-bronze/
-                                                   │ (evento ObjectCreated)
-                                                   ▼
-                                         montech-bronze2silver ──► S3 02-silver/
-                                                                      │ (evento ObjectCreated)
-                                                                      ▼
-                                                            montech-silver2gold ──► S3 03-gold/
-```
-
-| Função Lambda | Entrada | Saída | Layer (pandas, numpy, pytz) |
-|---|---|---|---|
-| `montech-ingest` | Requisição HTTP (Function URL) | `01-bronze/` | Não |
-| `montech-bronze2silver` | Evento do S3 em `01-bronze/` | `02-silver/` | Sim |
-| `montech-silver2gold` | Evento do S3 em `02-silver/` | `03-gold/` | Sim |
+1. [Pré-requisitos](#pré-requisitos)
+2. [Configuração das bibliotecas](#configuração-das-bibliotecas)
+3. [Configuração do MySQL e da URL da Lambda](#configuração-do-mysql-e-da-url-da-lambda)
+4. [Configuração na AWS (Lambdas, Layer e S3)](#configuração-na-aws-lambdas-layer-e-s3)
+5. [Frequência de coleta](#frequência-de-coleta)
+6. [Inicialização](#inicialização)
+7. [Problemas comuns](#problemas-comuns)
 
 ---
 
 ## Pré-requisitos
 
-- Python 3.9 ou superior
 - Banco MySQL acessível, com as tabelas `usuario`, `servidor`, `componente` e `servidorcomponente`
 - Arquivo `.env` com as credenciais do banco (veja abaixo)
 - URL da função Lambda configurada no script (veja abaixo)
 - Os arquivos `Script_Extracao.py` e `Organizador.py` **na mesma pasta**
 - Windows: terminal executado como **Administrador** (necessário para ler a temperatura da CPU)
-- Para a configuração na AWS: conta AWS com acesso ao console, ao bucket S3 do projeto e a uma máquina EC2 com Docker (usada para gerar a Layer)
 
 ---
 
@@ -78,17 +42,6 @@ Comando para baixar uma biblioteca específica:
 pip install nome_da_biblioteca
 ```
 
-Bibliotecas usadas pelo `Script_Extracao.py`:
-
-| Biblioteca | Para que serve |
-|---|---|
-| `pandas` | Monta e grava os CSVs |
-| `psutil` | Coleta as métricas do servidor |
-| `mysql-connector-python` | Conexão com o MySQL |
-| `python-dotenv` | Lê o arquivo `.env` |
-
-O envio à Lambda usa apenas a biblioteca padrão do Python (`urllib`), sem instalar nada extra.
-
 ---
 
 ## Configuração do MySQL e da URL da Lambda
@@ -103,22 +56,13 @@ DB_NAME=NomeDataBase
 URL_LAMBDA=https://<id-da-funcao>.lambda-url.us-east-1.on.aws/
 ```
 
-O `Script_Extracao.py` lê a variável `URL_LAMBDA` do `.env` (caso não esteja definida, usa a URL padrão configurada no topo do script):
+O `Script_Extracao.py` lê a variável `URL_LAMBDA` do `.env`:
 
 ```python
 URL_LAMBDA = os.getenv("URL_LAMBDA", "https://<id-da-funcao>.lambda-url.us-east-1.on.aws/")
 ```
 
-Cole a URL sem espaços no início ou no fim. Enquanto `URL_LAMBDA` estiver vazia ou apontando para uma Lambda inexistente, os envios falham com aviso e os CSVs continuam salvos localmente.
-
-### Como a Lambda recebe os arquivos
-
-- Requisição **POST** na Function URL, com o corpo em `text/csv`.
-- O caminho do arquivo no S3 vai no query param `filename`, por exemplo:
-  `?filename=01-bronze/<empresa>/<aeroporto>/<token>/<DD-MM-AAAA>/<HH>/<token>-AAAA-MM-DD-HH-MM-SS.csv`
-- A Lambda grava o corpo no bucket com essa chave e responde `200`.
-- Limite de **6 MB** por requisição. Os arquivos enviados são pequenos (um registro por arquivo).
-- Recomendado: validar o `filename` na Lambda (aceitar só chaves começando com `01-bronze/` e sem `..`).
+Cole a URL sem espaços no início ou no fim.
 
 ---
 
@@ -127,25 +71,17 @@ Cole a URL sem espaços no início ou no fim. Enquanto `URL_LAMBDA` estiver vazi
 Região utilizada em todo o projeto: **us-east-1 (N. Virgínia)**.
 Nos nomes abaixo, substitua `SEU_BUCKET` pelo nome do bucket do projeto (exemplo: `montech-datalake-4333`).
 
-Pacote de código: todas as funções usam o mesmo arquivo `functions_lambda.zip`, que contém `lambda_ingest.py`, `lambda_bronze2silver.py`, `lambda_silver2gold.py`, `etl_bronze2silver.py` e `etl_silver2gold.py`.
+Pacote de código: todas as funções usam o mesmo arquivo `functions_lambda.zip`, que deve conter:
 
-### Resumo das 3 funções
-
-| Configuração | `montech-ingest` | `montech-bronze2silver` | `montech-silver2gold` |
-|---|---|---|---|
-| Runtime | Python 3.14 | Python 3.14 | Python 3.14 |
-| Arquitetura | x86_64 | x86_64 | x86_64 |
-| Handler | `lambda_ingest.lambda_handler` | `lambda_bronze2silver.lambda_handler` | `lambda_silver2gold.lambda_handler` |
-| Memória | 256 MB | 1024 MB | 1024 MB |
-| Timeout | 30 segundos | 120 segundos | 120 segundos |
-| Layer | Nenhuma (Camadas: 0) | `montech-python-dependencies` (Camadas: 1) | `montech-python-dependencies` (Camadas: 1) |
-| Gatilho | Nenhum (usa Function URL) | S3, prefixo `01-bronze/` | S3, prefixo `02-silver/` |
-| Function URL | Sim | Não | Não |
-| Simultaneidade reservada | Não | Não | 1 |
+- `lambda_ingest.py`
+- `lambda_bronze2silver.py`
+- `lambda_silver2gold.py`
+- `lambda_financeiro_bronze2silver.py`
+- `lambda_financeiro_silver2gold.py`
+- `etl_bronze2silver.py`
+- `etl_silver2gold.py`
 
 ### Passo 1. Criar a Lambda de ingestão (`montech-ingest`)
-
-Recebe os CSVs enviados pelo `Script_Extracao.py` e grava no S3, na pasta `01-bronze/`.
 
 **Caminho:** Console AWS → **Lambda** → **Funções** → **Criar função**
 
@@ -174,8 +110,6 @@ Recebe os CSVs enviados pelo `Script_Extracao.py` e grava no S3, na pasta `01-br
 
 ### Passo 2. Criar a Function URL da `montech-ingest`
 
-A Function URL é o endereço que o `Script_Extracao.py` usa para enviar os arquivos.
-
 **Caminho:** Console AWS → **Lambda** → **Funções** → `montech-ingest` → aba **Configuração** → **URL da função** → **Criar URL da função**
 
 1. **Tipo de autenticação:** `NONE`.
@@ -183,11 +117,7 @@ A Function URL é o endereço que o `Script_Extracao.py` usa para enviar os arqu
 3. Copie a URL gerada, no formato `https://<id>.lambda-url.us-east-1.on.aws/`. Ela também aparece em **Visão geral da função** → **URL da função**.
 4. Cole a URL na variável `URL_LAMBDA` do `.env` do coletor (veja a seção [Configuração do MySQL e da URL da Lambda](#configuração-do-mysql-e-da-url-da-lambda)).
 
-> Com autenticação `NONE`, o endpoint fica acessível publicamente. O coletor atual não assina requisições AWS. Para produção, adicione um mecanismo de autenticação compatível com o coletor.
-
 ### Passo 3. Construir a Layer Python (pandas, numpy e pytz)
-
-A Layer fornece as bibliotecas usadas pelas Lambdas de processamento. Ela é gerada com Docker para ficar compatível com o ambiente Linux da Lambda.
 
 **Onde executar:** terminal da EC2 (com Docker instalado).
 
@@ -234,8 +164,6 @@ aws s3 cp montech-pandas-py314.zip \
 
 ### Passo 4. Criar a Lambda Bronze → Silver (`montech-bronze2silver`)
 
-Lê os arquivos novos de `01-bronze/`, trata os dados e grava o resultado em `02-silver/`.
-
 **Caminho:** Console AWS → **Lambda** → **Funções** → **Criar função** → **Criar do zero**
 
 1. **Nome da função:** `montech-bronze2silver`
@@ -263,11 +191,7 @@ Configure:
 **Anexar a Layer** — Na função: aba **Código** → role até a seção **Camadas** → **Adicionar uma camada** → **Camadas personalizadas** → selecione `montech-python-dependencies` e a versão mais recente → **Adicionar**.
 Ao concluir, o diagrama em **Visão geral da função** mostra **Camadas (1)**.
 
-> O código usa `pandas`, `pytz` e o módulo `etl_bronze2silver.py`. Por isso esta função também precisa da Layer.
-
 ### Passo 5. Criar a Lambda Silver → Gold (`montech-silver2gold`)
-
-Lê os arquivos novos de `02-silver/`, consolida os dados e grava o resultado em `03-gold/`.
 
 **Caminho:** Console AWS → **Lambda** → **Funções** → **Criar função** → **Criar do zero**
 
@@ -296,70 +220,138 @@ Configure:
 **Anexar a Layer** — Na função: aba **Código** → seção **Camadas** → **Adicionar uma camada** → **Camadas personalizadas** → `montech-python-dependencies` → **Adicionar**.
 
 **Limitar a simultaneidade** — Na função: aba **Configuração** → **Simultaneidade e limitações de recursos** (Concurrency) → **Editar** → **Reservar simultaneidade** → valor **1** → **Salvar**.
-Isso faz a função processar um arquivo por vez, evitando duas execuções atualizando os arquivos históricos ao mesmo tempo.
+### Passo 6. Criar a Lambda Financeiro Bronze -> Silver (`montech-financeiro-bronze2silver`)
 
-### Passo 6. Configurar os eventos do S3
+Configure:
 
-Os eventos ligam o bucket às Lambdas: quando um arquivo novo é criado em uma pasta, a Lambda correspondente é executada.
+| Onde | Campo | Valor |
+|---|---|---|
+| **Código** -> **Carregar de** -> **Arquivo .zip** | Arquivo | `functions_lambda.zip` |
+| **Código** -> **Configurações de runtime** -> **Editar** | Handler | `lambda_financeiro_bronze2silver.lambda_handler` |
+| **Configuração** -> **Configuração geral** -> **Editar** | Memória | 512 MB |
+| **Configuração** -> **Configuração geral** -> **Editar** | Timeout | 60 segundos |
+
+Variaveis de ambiente:
+
+| Chave | Valor |
+|---|---|
+| `NOME_BUCKET` | `SEU_BUCKET` |
+| `PREFIXO_BRONZE` | `01-bronze` |
+| `PREFIXO_SILVER` | `02-silver` |
+
+### Passo 7. Criar a Lambda Financeiro Silver -> Gold (`montech-financeiro-silver2gold`)
+
+Configure:
+
+| Onde | Campo | Valor |
+|---|---|---|
+| **Código** -> **Carregar de** -> **Arquivo .zip** | Arquivo | `functions_lambda.zip` |
+| **Código** -> **Configurações de runtime** -> **Editar** | Handler | `lambda_financeiro_silver2gold.lambda_handler` |
+| **Configuração** -> **Configuração geral** -> **Editar** | Memória | 512 MB |
+| **Configuração** -> **Configuração geral** -> **Editar** | Timeout | 60 segundos |
+
+Variaveis de ambiente:
+
+| Chave | Valor |
+|---|---|
+| `NOME_BUCKET` | `SEU_BUCKET` |
+| `PREFIXO_SILVER` | `02-silver` |
+| `PREFIXO_GOLD` | `03-gold` |
+| `USD_BRL_FALLBACK` | `5.40` |
+
+### Passo 8. Configurar os eventos do S3
 
 **Caminho:** Console AWS → **S3** → bucket `SEU_BUCKET` → aba **Propriedades** → **Notificações de eventos** → **Criar notificação de evento**
 
-Crie as duas notificações abaixo.
+Crie as notificacoes abaixo.
 
-**Notificação 1: Bronze → Silver**
+**Notificação 1: Bronze Componentes (`-components.csv`)**
 
 | Campo | Valor |
 |---|---|
-| Nome do evento | `bronze-to-silver` |
+| Nome do evento | `bronze-componentes-to-silver` |
 | Prefixo | `01-bronze/` |
-| Sufixo | Deixe em branco |
+| Sufixo | `-components.csv` |
 | Tipos de evento | **Todos os eventos de criação de objetos** (`s3:ObjectCreated:*`) |
 | Destino | **Função do Lambda** → `montech-bronze2silver` |
 
-**Notificação 2: Silver → Gold**
+**Notificação 2: Bronze Processos (`-processos.csv`)**
 
 | Campo | Valor |
 |---|---|
-| Nome do evento | `silver-to-gold` |
+| Nome do evento | `bronze-processos-to-silver` |
+| Prefixo | `01-bronze/` |
+| Sufixo | `-processos.csv` |
+| Tipos de evento | **Todos os eventos de criação de objetos** (`s3:ObjectCreated:*`) |
+| Destino | **Função do Lambda** → `montech-bronze2silver` |
+
+**Notificação 3: Bronze Chamados (`.json`)**
+
+| Campo | Valor |
+|---|---|
+| Nome do evento | `bronze-chamados-to-silver` |
+| Prefixo | `01-bronze/` |
+| Sufixo | `.json` |
+| Tipos de evento | **Todos os eventos de criação de objetos** (`s3:ObjectCreated:*`) |
+| Destino | **Função do Lambda** → `montech-bronze2silver` |
+
+**Notificação 4: Silver Componentes (`-components.csv`)**
+
+| Campo | Valor |
+|---|---|
+| Nome do evento | `silver-componentes-to-gold` |
 | Prefixo | `02-silver/` |
-| Sufixo | Deixe em branco |
+| Sufixo | `-components.csv` |
 | Tipos de evento | **Todos os eventos de criação de objetos** (`s3:ObjectCreated:*`) |
 | Destino | **Função do Lambda** → `montech-silver2gold` |
 
-> Não use filtro de sufixo `.csv`: o Java também envia JSONs de chamados ao Bronze, e as funções diferenciam os arquivos pelo caminho e pela extensão.
+**Notificação 5: Silver Chamados (`.json`)**
 
-### Passo 7. Conferir a configuração
+| Campo | Valor |
+|---|---|
+| Nome do evento | `silver-chamados-to-gold` |
+| Prefixo | `02-silver/` |
+| Sufixo | `.json` |
+| Tipos de evento | **Todos os eventos de criação de objetos** (`s3:ObjectCreated:*`) |
+| Destino | **Função do Lambda** → `montech-silver2gold` |
+
+
+**Notificacao 6: Financeiro Bronze -> Silver**
+
+| Campo | Valor |
+|---|---|
+| Nome do evento | `financeiro-bronze-to-silver` |
+| Prefixo | `01-bronze/` |
+| Sufixo | `-financeiro.csv` |
+| Tipos de evento | **Todos os eventos de criação de objetos** (`s3:ObjectCreated:*`) |
+| Destino | **Função do Lambda** -> `montech-financeiro-bronze2silver` |
+
+**Notificacao 7: Financeiro Silver -> Gold**
+
+| Campo | Valor |
+|---|---|
+| Nome do evento | `financeiro-silver-to-gold` |
+| Prefixo | `02-silver/` |
+| Sufixo | `-financeiro.csv` |
+| Tipos de evento | **Todos os eventos de criação de objetos** (`s3:ObjectCreated:*`) |
+| Destino | **Função do Lambda** -> `montech-financeiro-silver2gold` |
+
+Padrao de nome esperado para financeiro:
+
+- Bronze: `01-bronze/<idEmpresa>/<idAeroporto>/financeiro/awsCusto_YYYY-MM-financeiro.csv`
+- Silver: `02-silver/<idEmpresa>/<idAeroporto>/financeiro/awsCustoDiario_YYYY-MM-financeiro.csv`
+
+### Passo 9. Conferir a configuração
 
 | O que conferir | Onde olhar |
 |---|---|
-| As 3 funções existem | Console AWS → **Lambda** → **Funções** |
+| As 5 funcoes existem | Console AWS → **Lambda** → **Funções** |
 | `montech-ingest` tem URL | **Visão geral da função** → **URL da função** (e **Camadas (0)**) |
 | `montech-bronze2silver` tem gatilho S3 e Layer | **Visão geral da função** (bloco **S3** e **Camadas (1)**) e aba **Configuração** → **Gatilhos** |
 | `montech-silver2gold` tem gatilho S3 e Layer | **Visão geral da função** (bloco **S3** e **Camadas (1)**) e aba **Configuração** → **Gatilhos** |
-| Os arquivos do código estão na função | Aba **Código** → explorador de arquivos: `etl_bronze2silver.py`, `etl_silver2gold.py`, `lambda_bronze2silver.py`, `lambda_ingest.py` e `lambda_silver2gold.py` |
+| Lambdas financeiras com gatilho S3 | **Visão geral da função** de `montech-financeiro-bronze2silver` e `montech-financeiro-silver2gold` |
+| Os arquivos do código estão na função | Aba **Código** → explorador de arquivos: `lambda_ingest.py`, `lambda_bronze2silver.py`, `lambda_silver2gold.py`, `lambda_financeiro_bronze2silver.py`, `lambda_financeiro_silver2gold.py` e pasta `GerarFinanceiro/` |
 | Os eventos do S3 existem | **S3** → bucket → **Propriedades** → **Notificações de eventos** |
-
-Ainda não é necessário ter dados históricos no bucket: eles são gerados quando o coletor começa a enviar arquivos.
-
----
-
-## Organização dos arquivos
-
-O `Organizador.py` devolve a pasta do servidor. A partir dela, o script cria:
-
-```
-<pasta do Organizador>/<token>/<DD-MM-AAAA>/
-├── <token>-AAAA-MM-DD.csv                              CSV do dia (somente local)
-├── <token>-AAAA-MM-DD-processos.csv                    processos do dia (somente local)
-└── <HH>/
-    ├── <token>-AAAA-MM-DD-HH-MM-SS.csv                 um registro de componentes
-    └── <token>-AAAA-MM-DD-HH-MM-SS-processos.csv       um registro de processos
-```
-
-- O CSV do dia é o histórico local, com todas as linhas, e **não** é enviado.
-- Os arquivos da pasta da hora são pequenos, enviados **uma única vez** cada.
-- No S3, a chave começa sempre com `01-bronze/` e segue o mesmo caminho acima.
-- Se um envio falhar, o arquivo fica pendente e é reenviado nos próximos registros (e ao encerrar com `Ctrl+C`).
 
 ---
 

@@ -29,5 +29,5 @@ GerarFinanceiro/doc/exemplo_gold.json
 # Ambientes virtuais
 .venv/
 venv/
-
+dashBilling.md
 AGENTS.md
