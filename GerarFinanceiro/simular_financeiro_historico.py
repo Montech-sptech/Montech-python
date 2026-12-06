@@ -20,7 +20,6 @@ PASSO_REGISTRO = timedelta(hours=6)
 REGISTROS_DIA = 4
 SEMENTE_PADRAO = 42
 REGIAO_AWS_SAOPAULO = "sa-east-1"
-REGIAO_AWS_N_VIRGINIA = "us-east-1"
 MINUTOS_MES_AWS = 43_800
 
 DISTRIBUICAO_HORA = {0: 0.10, 6: 0.35, 12: 0.35, 18: 0.20}
@@ -67,13 +66,6 @@ SERVICOS_AWS = {
         "usage_unit": "invocations",
         "region": REGIAO_AWS_SAOPAULO,
     },
-    "VPC-IPv4Publico": {
-        "custo_mensal_usd": 7.30,
-        "fator_variavel": False,
-        "ruido": 0.07,
-        "usage_unit": "public-ipv4-hours",
-        "region": REGIAO_AWS_N_VIRGINIA,
-    },
 }
 
 COLUNAS_AWS = [
@@ -87,21 +79,6 @@ COLUNAS_AWS = [
     "usage_value",
     "usage_unit",
 ]
-
-
-def definir_participacao_por_aeroporto() -> dict[int, float]:
-    referencias = [0.48, 0.32, 0.20, 0.10, 0.07, 0.05, 0.03]
-    participacao_por_aeroporto = {}
-    total = 0.0
-    for idx, aeroporto in enumerate(AEROPORTOS):
-        valor = referencias[idx] if idx < len(referencias) else 0.03
-        participacao_por_aeroporto[aeroporto["idAeroporto"]] = valor
-        total += valor
-
-    if total <= 0:
-        return {aeroporto["idAeroporto"]: 1.0 / len(AEROPORTOS) for aeroporto in AEROPORTOS}
-
-    return {id_aeroporto: (valor / total) for id_aeroporto, valor in participacao_por_aeroporto.items()}
 
 
 def fim_periodo_inclusivo_atual() -> datetime:
@@ -150,7 +127,7 @@ def timestamp_utc_iso(ts_brasilia: datetime) -> str:
 
 
 def usage_value(service: str, timestamp: datetime) -> float:
-    if service in {"EC2", "VPC-IPv4Publico"}:
+    if service == "EC2":
         return 12.0
     if service.startswith("Lambda"):
         return 1080.0
@@ -227,7 +204,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "Gera dados financeiros bronze por aeroporto em "
-            "01-bronze/<idEmpresa>/<idAeroporto>/awsCusto_YYYY-MM-financeiro.csv "
+            "01-bronze/<idEmpresa>/<idAeroporto>/financeiro/awsCusto_YYYY-MM-financeiro.csv "
             "de 2026-08-01 ate a ultima janela de 6h no horario de Brasilia."
         )
     )
@@ -266,7 +243,7 @@ def main() -> None:
             )
 
     for (id_empresa, id_aeroporto, mes_txt), linhas in sorted(saida.items()):
-        pasta = PASTA_BRONZE / str(id_empresa) / str(id_aeroporto)
+        pasta = PASTA_BRONZE / str(id_empresa) / str(id_aeroporto) / "financeiro"
         pasta.mkdir(parents=True, exist_ok=True)
         arquivo = pasta / f"awsCusto_{mes_txt}-financeiro.csv"
         escrever_csv(arquivo, COLUNAS_AWS, linhas)

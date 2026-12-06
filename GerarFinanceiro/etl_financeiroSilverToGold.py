@@ -2,15 +2,13 @@ import argparse
 import calendar
 import csv
 import json
-import os
+import re
 from collections import defaultdict
 from datetime import datetime
+from io import StringIO
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
-
-import mysql.connector
-from dotenv import load_dotenv
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -25,17 +23,8 @@ SERVICOS = {
     "Lambda-BronzeToSilver",
     "Lambda-SilverToGold",
 }
-
 URL_AWESOMEAPI_USDBRL = "https://economia.awesomeapi.com.br/json/last/USD-BRL"
-
-SQL_ORCAMENTO_AEROPORTO = """
-    SELECT a.fkEmpresa AS idEmpresa, a.idAeroporto, a.gastoVariavelPretendido
-    FROM aeroporto a
-    WHERE a.statusAtividade = 1
-      AND a.gastoVariavelPretendido IS NOT NULL
-"""
-
-load_dotenv()
+PADRAO_ARQUIVO_SILVER = re.compile(r"^awsCustoDiario_(\d{4}-\d{2})-financeiro\.csv$", re.IGNORECASE)
 
 
 def para_float_positivo(valor: str | None) -> float | None:
@@ -44,14 +33,6 @@ def para_float_positivo(valor: str | None) -> float | None:
     except (TypeError, ValueError):
         return None
     return numero if numero >= 0 else None
-
-
-def para_int_positivo(valor: str | None) -> int | None:
-    try:
-        numero = int((valor or "").strip())
-    except (TypeError, ValueError):
-        return None
-    return numero if numero > 0 else None
 
 
 def parse_timestamp_utc(valor: str | None) -> datetime | None:
@@ -83,50 +64,6 @@ def em_brl(valor_usd: float | None, cotacao_usd_brl: float) -> float | None:
     return round(valor_usd * cotacao_usd_brl, 2)
 
 
-def conectar_banco():
-    try:
-        return mysql.connector.connect(
-            host=os.getenv("DB_HOST"),
-            user=os.getenv("DB_USER"),
-            password=os.getenv("DB_PASSWORD"),
-            database=os.getenv("DB_NAME"),
-            port=os.getenv("DB_PORT"),
-        )
-    except mysql.connector.Error as erro:
-        print(f"Aviso: nao foi possivel conectar ao MySQL para buscar gastoVariavelPretendido ({erro}).")
-        return None
-
-
-def carregar_orcamento_mensal_por_aeroporto_brl() -> dict[tuple[int, int], float]:
-    conexao = conectar_banco()
-    if conexao is None:
-        return {}
-
-    cursor = None
-    try:
-        cursor = conexao.cursor()
-        cursor.execute(SQL_ORCAMENTO_AEROPORTO)
-        linhas = cursor.fetchall()
-        orcamentos: dict[tuple[int, int], float] = {}
-        for id_empresa, id_aeroporto, gasto_variavel_pretendido in linhas:
-            if gasto_variavel_pretendido is None:
-                continue
-            valor = para_float_positivo(str(gasto_variavel_pretendido))
-            if valor is None:
-                continue
-            orcamentos[(int(id_empresa), int(id_aeroporto))] = round(valor, 2)
-
-        print(f"Orcamentos carregados do banco: aeroportos={len(orcamentos)}")
-        return orcamentos
-    except mysql.connector.Error as erro:
-        print(f"Aviso: erro ao consultar gastoVariavelPretendido ({erro}).")
-        return {}
-    finally:
-        if cursor is not None:
-            cursor.close()
-        conexao.close()
-
-
 def mes_anterior(ano: int, mes: int) -> tuple[int, int]:
     if mes == 1:
         return ano - 1, 12
@@ -150,54 +87,6 @@ def alinhar_mes_anterior(acumulado_anterior: list[float], tamanho: int) -> list[
     return acumulado_anterior + [acumulado_anterior[-1]] * (tamanho - len(acumulado_anterior))
 
 
-def carregar_silver() -> tuple[
-    dict[tuple[int, int, int, int, int], dict[str, float]],
-    dict[tuple[int, int], set[tuple[int, int]]],
-    dict[tuple[int, int], dict[str, str]],
-]:
-    arquivos = sorted(PASTA_SILVER.glob("*/*/awsCustoDiario_*.csv"))
-    if not arquivos:
-        return {}, {}, {}
-
-    aws_por_dia_aeroporto: dict[tuple[int, int, int, int, int], dict[str, float]] = defaultdict(lambda: defaultdict(float))
-    aeroportos_por_mes: dict[tuple[int, int], set[tuple[int, int]]] = defaultdict(set)
-    metadados_aeroporto: dict[tuple[int, int], dict[str, str]] = {}
-
-    for arquivo in arquivos:
-        with arquivo.open("r", newline="", encoding="utf-8") as fp:
-            leitor = csv.DictReader(fp, delimiter=";")
-            for linha in leitor:
-                ts = parse_timestamp_utc(linha.get("timestamp_utc"))
-                if not ts:
-                    continue
-
-                id_empresa = para_int_positivo(linha.get("idEmpresa"))
-                id_aeroporto = para_int_positivo(linha.get("idAeroporto"))
-                if id_empresa is None or id_aeroporto is None:
-                    continue
-
-                service = (linha.get("service") or "").strip()
-                if service not in SERVICOS:
-                    continue
-
-                custo = para_float_positivo(linha.get("aws_cost_usd"))
-                if custo is None:
-                    continue
-
-                chave_aeroporto = (id_empresa, id_aeroporto)
-                chave_dia_aeroporto = (id_empresa, id_aeroporto, ts.year, ts.month, ts.day)
-                chave_mes = (ts.year, ts.month)
-
-                metadados_aeroporto[chave_aeroporto] = {
-                    "codigoAeroporto": (linha.get("codigoAeroporto") or "").strip(),
-                }
-
-                aws_por_dia_aeroporto[chave_dia_aeroporto][service] += custo
-                aeroportos_por_mes[chave_mes].add(chave_aeroporto)
-
-    return aws_por_dia_aeroporto, aeroportos_por_mes, metadados_aeroporto
-
-
 def construir_json_aeroporto_mes(
     id_empresa: int,
     id_aeroporto: int,
@@ -206,10 +95,7 @@ def construir_json_aeroporto_mes(
     aws_por_dia_aeroporto: dict[tuple[int, int, int, int, int], dict[str, float]],
     metadados_aeroporto: dict[tuple[int, int], dict[str, str]],
     usd_brl: float,
-    orcamento_por_aeroporto_brl: dict[tuple[int, int], float],
-    orcamento_total_mensal_usd: float,
     primeiro_mes: tuple[int, int],
-    qtd_aeroportos_ativos: int,
 ) -> dict:
     dias_no_mes = calendar.monthrange(ano, mes)[1]
 
@@ -247,19 +133,6 @@ def construir_json_aeroporto_mes(
     gasto_mes = round(sum(gasto_diario[:dias_decorridos]), 2) if dias_decorridos > 0 else 0.0
     gasto_medio_diario = round((gasto_mes / dias_decorridos), 2) if dias_decorridos > 0 else 0.0
     projecao_fechamento = gasto_mes if mes_fechado else round(gasto_mes + (gasto_medio_diario * dias_restantes), 2)
-
-    orcamento_mensal_brl_db = orcamento_por_aeroporto_brl.get((id_empresa, id_aeroporto))
-    if orcamento_mensal_brl_db is not None and orcamento_mensal_brl_db > 0 and usd_brl > 0:
-        orcamento_mensal_brl = round(orcamento_mensal_brl_db, 2)
-        orcamento_mensal = round(orcamento_mensal_brl / usd_brl, 4)
-    else:
-        share_orcamento = 1.0 / max(qtd_aeroportos_ativos, 1)
-        orcamento_mensal = round(orcamento_total_mensal_usd * share_orcamento, 2)
-        orcamento_mensal_brl = em_brl(orcamento_mensal, usd_brl) or 0.0
-
-    orcamento_consumido_pct = round((gasto_mes / orcamento_mensal) * 100.0, 1) if orcamento_mensal > 0 else 0.0
-    projecao_consumo_pct = round((projecao_fechamento / orcamento_mensal) * 100.0, 1) if orcamento_mensal > 0 else 0.0
-    folga_projetada = round(orcamento_mensal - projecao_fechamento, 2)
 
     serie_diaria = []
     acumulado_usd = 0.0
@@ -385,12 +258,8 @@ def construir_json_aeroporto_mes(
         "dias_decorridos": dias_decorridos,
         "dias_restantes": dias_restantes,
         "pct_mes_decorrido": pct_mes_decorrido,
-        "orcamento_mensal_brl": orcamento_mensal_brl,
         "gasto_mes_brl": em_brl(gasto_mes, usd_brl),
-        "orcamento_consumido_pct": orcamento_consumido_pct,
         "projecao_fechamento_brl": em_brl(projecao_fechamento, usd_brl),
-        "projecao_consumo_pct": projecao_consumo_pct,
-        "folga_projetada_brl": em_brl(folga_projetada, usd_brl),
         "gasto_mes_anterior_brl": em_brl(gasto_mes_anterior, usd_brl),
         "variacao_vs_mes_anterior_brl": em_brl(variacao_vs_mes_anterior_usd, usd_brl),
         "variacao_vs_mes_anterior_pct": variacao_vs_mes_anterior_pct,
@@ -406,45 +275,145 @@ def construir_json_aeroporto_mes(
     }
 
 
-def processar_todos(
-    usd_brl: float,
-    orcamento_total_mensal_usd: float,
-) -> None:
-    aws_por_dia_aeroporto, aeroportos_por_mes, metadados_aeroporto = carregar_silver()
-    orcamento_por_aeroporto_brl = carregar_orcamento_mensal_por_aeroporto_brl()
+def _ler_csv(caminho: Path) -> list[dict[str, str]]:
+    with caminho.open("r", newline="", encoding="utf-8") as arquivo:
+        return list(csv.DictReader(StringIO(arquivo.read()), delimiter=";"))
 
-    if not aeroportos_por_mes:
-        print(f"Nenhum arquivo encontrado em: {PASTA_SILVER}/<idEmpresa>/<idAeroporto>/awsCustoDiario_YYYY-MM.csv")
+
+def _parse_silver_path(caminho: Path) -> tuple[int, int, int, int] | None:
+    try:
+        id_empresa = int(caminho.parents[2].name)
+        id_aeroporto = int(caminho.parents[1].name)
+    except ValueError:
+        return None
+
+    match = PADRAO_ARQUIVO_SILVER.match(caminho.name)
+    if match is None:
+        return None
+
+    mes_ref = match.group(1)
+    try:
+        ano = int(mes_ref[:4])
+        mes = int(mes_ref[5:7])
+    except (ValueError, IndexError):
+        return None
+
+    if not (1 <= mes <= 12):
+        return None
+
+    return id_empresa, id_aeroporto, ano, mes
+
+
+def _silver_path(id_empresa: int, id_aeroporto: int, ano: int, mes: int) -> Path:
+    return (
+        PASTA_SILVER
+        / str(id_empresa)
+        / str(id_aeroporto)
+        / "financeiro"
+        / f"awsCustoDiario_{ano:04d}-{mes:02d}-financeiro.csv"
+    )
+
+
+def _carregar_mes_silver(
+    id_empresa: int,
+    id_aeroporto: int,
+    ano: int,
+    mes: int,
+) -> tuple[dict[tuple[int, int, int, int, int], dict[str, float]], dict[tuple[int, int], dict[str, str]]]:
+    aws_por_dia_aeroporto: dict[tuple[int, int, int, int, int], dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    metadados_aeroporto: dict[tuple[int, int], dict[str, str]] = {}
+
+    caminho = _silver_path(id_empresa, id_aeroporto, ano, mes)
+    if not caminho.exists():
+        return aws_por_dia_aeroporto, metadados_aeroporto
+
+    linhas = _ler_csv(caminho)
+    for linha in linhas:
+        ts = parse_timestamp_utc(linha.get("timestamp_utc"))
+        if not ts:
+            continue
+
+        service = (linha.get("service") or "").strip()
+        if service not in SERVICOS:
+            continue
+
+        custo = para_float_positivo(linha.get("aws_cost_usd"))
+        if custo is None:
+            continue
+
+        chave_aeroporto = (id_empresa, id_aeroporto)
+        chave_dia_aeroporto = (id_empresa, id_aeroporto, ts.year, ts.month, ts.day)
+        metadados_aeroporto[chave_aeroporto] = {
+            "codigoAeroporto": (linha.get("codigoAeroporto") or "").strip(),
+        }
+        aws_por_dia_aeroporto[chave_dia_aeroporto][service] += custo
+
+    return aws_por_dia_aeroporto, metadados_aeroporto
+
+
+def _merge_aws_maps(
+    base: dict[tuple[int, int, int, int, int], dict[str, float]],
+    extra: dict[tuple[int, int, int, int, int], dict[str, float]],
+) -> dict[tuple[int, int, int, int, int], dict[str, float]]:
+    out: dict[tuple[int, int, int, int, int], dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    for chave, mapa in base.items():
+        for service, valor in mapa.items():
+            out[chave][service] += valor
+    for chave, mapa in extra.items():
+        for service, valor in mapa.items():
+            out[chave][service] += valor
+    return out
+
+
+def processar_todos(usd_brl: float) -> None:
+    arquivos_silver = sorted(PASTA_SILVER.glob("*/*/financeiro/awsCustoDiario_*-financeiro.csv"))
+    if not arquivos_silver:
+        print(
+            "Nenhum arquivo encontrado em: "
+            f"{PASTA_SILVER}/<idEmpresa>/<idAeroporto>/financeiro/awsCustoDiario_YYYY-MM-financeiro.csv"
+        )
         return
 
-    meses = sorted(aeroportos_por_mes.keys())
-    primeiro_mes = meses[0]
-    qtd_aeroportos_ativos = len(metadados_aeroporto)
-
+    processados: set[tuple[int, int, int, int]] = set()
     total_arquivos = 0
-    for ano, mes in meses:
-        for id_empresa, id_aeroporto in sorted(aeroportos_por_mes[(ano, mes)]):
-            json_gold = construir_json_aeroporto_mes(
-                id_empresa=id_empresa,
-                id_aeroporto=id_aeroporto,
-                ano=ano,
-                mes=mes,
-                aws_por_dia_aeroporto=aws_por_dia_aeroporto,
-                metadados_aeroporto=metadados_aeroporto,
-                usd_brl=usd_brl,
-                orcamento_por_aeroporto_brl=orcamento_por_aeroporto_brl,
-                orcamento_total_mensal_usd=orcamento_total_mensal_usd,
-                primeiro_mes=primeiro_mes,
-                qtd_aeroportos_ativos=qtd_aeroportos_ativos,
-            )
 
-            caminho_saida = PASTA_GOLD / "financeiro" / str(id_empresa) / str(id_aeroporto) / f"{ano:04d}-{mes:02d}.json"
-            caminho_saida.parent.mkdir(parents=True, exist_ok=True)
-            with caminho_saida.open("w", encoding="utf-8") as arquivo_json:
-                json.dump(json_gold, arquivo_json, ensure_ascii=False, indent=2)
+    for arquivo in arquivos_silver:
+        parsed = _parse_silver_path(arquivo)
+        if parsed is None:
+            continue
 
-            total_arquivos += 1
-            print(f"gold={id_empresa}/{id_aeroporto}/{ano:04d}-{mes:02d}.json")
+        id_empresa, id_aeroporto, ano, mes = parsed
+        chave_proc = (id_empresa, id_aeroporto, ano, mes)
+        if chave_proc in processados:
+            continue
+        processados.add(chave_proc)
+
+        ano_ant, mes_ant = mes_anterior(ano, mes)
+        aws_mes_atual, meta_atual = _carregar_mes_silver(id_empresa, id_aeroporto, ano, mes)
+        aws_mes_anterior, meta_ant = _carregar_mes_silver(id_empresa, id_aeroporto, ano_ant, mes_ant)
+
+        aws_por_dia = _merge_aws_maps(aws_mes_anterior, aws_mes_atual)
+        metadados = {**meta_ant, **meta_atual}
+
+        primeiro_mes = (ano_ant, mes_ant) if aws_mes_anterior else (ano, mes)
+        json_gold = construir_json_aeroporto_mes(
+            id_empresa=id_empresa,
+            id_aeroporto=id_aeroporto,
+            ano=ano,
+            mes=mes,
+            aws_por_dia_aeroporto=aws_por_dia,
+            metadados_aeroporto=metadados,
+            usd_brl=usd_brl,
+            primeiro_mes=primeiro_mes,
+        )
+
+        caminho_saida = PASTA_GOLD / "financeiro" / str(id_empresa) / str(id_aeroporto) / f"{ano:04d}-{mes:02d}.json"
+        caminho_saida.parent.mkdir(parents=True, exist_ok=True)
+        with caminho_saida.open("w", encoding="utf-8") as arquivo_json:
+            json.dump(json_gold, arquivo_json, ensure_ascii=False, indent=2)
+
+        total_arquivos += 1
+        print(f"gold={id_empresa}/{id_aeroporto}/{ano:04d}-{mes:02d}.json")
 
     print(f"Concluido silver->gold. jsons_gerados={total_arquivos}")
 
@@ -452,21 +421,21 @@ def processar_todos(
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "ETL financeiro silver->gold lendo 02-silver/<idEmpresa>/<idAeroporto>/awsCustoDiario_YYYY-MM.csv "
-            "e gerando 03-gold/financeiro/<idEmpresa>/<idAeroporto>/YYYY-MM.json com orcamento por aeroporto "
-            "buscado no MySQL via .env (gastoVariavelPretendido)."
+            "Executa ETL financeiro silver->gold local lendo "
+            "02-silver/<idEmpresa>/<idAeroporto>/financeiro/awsCustoDiario_YYYY-MM-financeiro.csv "
+            "e gerando 03-gold/financeiro/<idEmpresa>/<idAeroporto>/YYYY-MM.json."
         )
     )
+    parser.add_argument("--usdBrl", type=float, default=None)
     parser.add_argument("--usdBrlFallback", type=float, default=5.40)
-    parser.add_argument("--orcamentoTotalMensalUsd", type=float, default=2690.0)
     args = parser.parse_args()
 
-    cotacao_usd_brl = obter_cotacao_usd_brl_awesomeapi(args.usdBrlFallback)
+    if args.usdBrl is not None and args.usdBrl > 0:
+        cotacao_usd_brl = args.usdBrl
+    else:
+        cotacao_usd_brl = obter_cotacao_usd_brl_awesomeapi(args.usdBrlFallback)
 
-    processar_todos(
-        usd_brl=cotacao_usd_brl,
-        orcamento_total_mensal_usd=args.orcamentoTotalMensalUsd,
-    )
+    processar_todos(usd_brl=cotacao_usd_brl)
 
 
 if __name__ == "__main__":
