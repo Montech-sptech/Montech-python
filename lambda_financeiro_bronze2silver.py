@@ -20,18 +20,23 @@ def valor_invalido(valor: str | None) -> bool:
 
 
 def _parse_financeiro_key(key: str, prefixo_bronze: str) -> tuple[str, str, str] | None:
-    partes = key.split("/")
-    if len(partes) < 6:
+    partes = [p for p in key.split("/") if p]
+    prefixo_partes = [p for p in prefixo_bronze.split("/") if p]
+
+    if len(partes) < len(prefixo_partes) + 4:
         return None
-    if partes[0] != prefixo_bronze:
+
+    if partes[: len(prefixo_partes)] != prefixo_partes:
         return None
-    if partes[3] != "financeiro":
+
+    idx = len(prefixo_partes)
+    if partes[idx + 2] != "financeiro":
         return None
     if not key.lower().endswith(".csv"):
         return None
 
-    id_empresa = partes[1]
-    id_aeroporto = partes[2]
+    id_empresa = partes[idx]
+    id_aeroporto = partes[idx + 1]
     nome_arquivo = partes[-1]
     if PADRAO_ARQUIVO_BRONZE.match(nome_arquivo) is None:
         return None
