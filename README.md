@@ -237,7 +237,7 @@ Isso gera os arquivos da data informada dentro da Bronze existente. Arquivos com
 
 Os episódios acima dos limites são esparsos: cada métrica alertável tem 25% de chance por dia e não recebe episódios em dias consecutivos. Com 3 servidores e 5 métricas alertáveis por servidor, a média esperada é de aproximadamente 12 episódios em 4 dias; o total real varia conforme a semente.
 
-Para executar `todas` ou `silver-gold`, configure no `.env` as credenciais de leitura do MySQL e o caminho onde a ETL deve gerar o CSV local de referência. A consulta junta `servidor`, `aeroporto`, `servidorcomponente` e `componente`, filtra servidores e aeroportos ativos, e exporta as colunas:
+Para a primeira execução de `todas` ou `silver-gold`, configure no `.env` as credenciais de leitura do MySQL e o caminho onde a ETL deve gerar o CSV local de referência. A consulta junta `servidor`, `aeroporto`, `servidorcomponente` e `componente`, filtra servidores e aeroportos ativos, e exporta as colunas:
 
 `token`, `idServidor`, `nomeServidor`, `idAeroporto`, `nomeAeroporto`, `codigoAeroporto`, `idEmpresa`, `idServidorComponente`, `nomeComponente`, `nomeCodigo`, `unidadeMedida`, `limiteAtencao`, `limiteCritico`.
 
@@ -257,7 +257,13 @@ SEMENTE_FECHAMENTO=0
 BASE_LINK_JIRA=https://jira-simulado.local
 ```
 
-Em cada execução de `todas` ou `silver-gold` que tenha componentes para processar, a ETL atualiza `CSV_REFERENCIA_CHAMADOS` com os dados do MySQL e usa esse arquivo na simulação. O caminho relativo é resolvido a partir da pasta do projeto. Cada chamado histórico gera eventos ABERTO e FECHADO, com duração determinística entre 2 e 5 horas. A duração tem distribuição concentrada perto de 3,5 horas, recebe um ajuste pela severidade e aumenta para inícios fora do horário comercial ou em fins de semana. Esses prazos são dados sintéticos, não tempos reais de resolução.
+Em execuções de `todas` ou `silver-gold` que tenham componentes para processar, a ETL reutiliza o CSV válido em `CSV_REFERENCIA_CHAMADOS` sem consultar o MySQL. Se o arquivo não existir ou estiver inválido, tenta gerá-lo pelo banco. Para buscar limites e componentes atualizados, use `--atualizar-referencia`; se o MySQL estiver indisponível, a ETL avisa e reutiliza um CSV local válido. O caminho relativo é resolvido a partir da pasta do projeto. Cada chamado histórico gera eventos ABERTO e FECHADO, com duração determinística entre 2 e 5 horas. A duração tem distribuição concentrada perto de 3,5 horas, recebe um ajuste pela severidade e aumenta para inícios fora do horário comercial ou em fins de semana. Esses prazos são dados sintéticos, não tempos reais de resolução.
+
+Atualizar manualmente a referência pelo MySQL (se não houver dados Silver para processar, informe `--etapa silver-gold`):
+
+```powershell
+python etl_local.py --etapa silver-gold --atualizar-referencia
+```
 
 Executar somente uma etapa:
 
@@ -266,7 +272,7 @@ python etl_local.py --etapa bronze-silver
 python etl_local.py --etapa silver-gold
 ```
 
-`bronze-silver` não acessa o MySQL; `silver-gold` precisa das variáveis `DB_*`, pois atualiza a referência antes da simulação de chamados.
+`bronze-silver` não acessa o MySQL. `silver-gold` usa o CSV de referência local se válido; as variáveis `DB_*` só são necessárias quando a referência precisa ser criada ou quando se solicita uma atualização.
 
 Também é possível informar diretórios diferentes:
 

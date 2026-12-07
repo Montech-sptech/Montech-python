@@ -30,6 +30,7 @@ from etl_silver2gold import (
 )
 from simular_java_local import (
     COLUNAS_REFERENCIA,
+    carregar_referencias,
     configuracao_do_ambiente,
     simular_java_local,
 )
@@ -194,6 +195,52 @@ def exportar_referencia_chamados(caminho: Path) -> int:
         f"exportado(s) para {caminho}"
     )
     return len(tabela)
+
+
+def preparar_referencia_chamados(
+    caminho: Path,
+    atualizar: bool = False,
+) -> int:
+    """Reutiliza a referência local ou atualiza-a pelo MySQL."""
+    if caminho.is_file() and not atualizar:
+        try:
+            referencias = carregar_referencias(caminho)
+            if not referencias:
+                raise ValueError("o CSV não contém componentes.")
+        except ValueError as erro:
+            print(
+                f"[AVISO] Referência local inválida ({erro}); "
+                "tentando atualizar pelo MySQL."
+            )
+        else:
+            print(
+                f"[REFERÊNCIA LOCAL] Reutilizando {len(referencias)} "
+                f"componente(s) de {caminho}. "
+                "Use --atualizar-referencia para atualizar."
+            )
+            return len(referencias)
+
+    try:
+        return exportar_referencia_chamados(caminho)
+    except (RuntimeError, ValueError) as erro:
+        if caminho.is_file():
+            try:
+                referencias = carregar_referencias(caminho)
+                if not referencias:
+                    raise ValueError("o CSV não contém componentes.")
+            except ValueError as erro_cache:
+                raise RuntimeError(
+                    "Não foi possível atualizar a referência pelo MySQL "
+                    f"({erro}); o CSV local também é inválido ({erro_cache})."
+                ) from erro
+
+            print(
+                f"[AVISO] Não foi possível atualizar a referência pelo "
+                f"MySQL ({erro}); reutilizando o cache com "
+                f"{len(referencias)} componente(s): {caminho}"
+            )
+            return len(referencias)
+        raise
 
 
 def _data_iso(nome: str):
@@ -508,6 +555,14 @@ def main():
         default="todas",
         help="Etapa que será executada (padrão: todas).",
     )
+    parser.add_argument(
+        "--atualizar-referencia",
+        action="store_true",
+        help=(
+            "Atualiza a referência de servidores e componentes pelo MySQL; "
+            "se falhar, reutiliza um CSV local válido."
+        ),
+    )
     args = parser.parse_args()
 
     bronze_root = args.bronze.resolve()
@@ -556,13 +611,15 @@ def main():
             silver_root,
             gold_root,
         )
-        if servidores_processados:
-            # A referência local é atualizada antes da simulação; os eventos
-            # gerados percorrem Bronze -> Silver -> Gold na mesma execução.
+        if servidores_processados or args.atualizar_referencia:
             try:
-                exportar_referencia_chamados(caminho_referencia)
+                preparar_referencia_chamados(
+                    caminho_referencia,
+                    atualizar=args.atualizar_referencia,
+                )
             except (RuntimeError, ValueError) as erro:
                 parser.error(str(erro))
+        if servidores_processados:
             arquivos_chamados = simular_java_local(
                 gold_root / "java-alertas-historico",
                 caminho_referencia,

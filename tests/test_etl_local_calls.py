@@ -105,14 +105,15 @@ def test_etl_local_generates_and_processes_simulated_calls_in_one_run(
             str(gold_root),
         ],
     )
-    def referencia_ja_gerada(caminho):
-        assert caminho.is_file()
-        return len(reference)
+    def consulta_mysql_nao_esperada(_):
+        raise AssertionError(
+            "A referência local existente deve ser reutilizada."
+        )
 
     monkeypatch.setattr(
         etl_local,
         "exportar_referencia_chamados",
-        referencia_ja_gerada,
+        consulta_mysql_nao_esperada,
     )
 
     etl_local.main()
@@ -132,9 +133,14 @@ def test_etl_local_generates_and_processes_simulated_calls_in_one_run(
             / "TKN"
         ).rglob("*.json")
     )
-    assert len(bronze_calls) == 1
+    assert len(bronze_calls) == 2
+    aberto_path = next(
+        caminho
+        for caminho in bronze_calls
+        if caminho.name.endswith("-ABERTO.json")
+    )
     bronze_payload = json.loads(
-        bronze_calls[0].read_text(encoding="utf-8")
+        aberto_path.read_text(encoding="utf-8")
     )
     assert bronze_payload["evento"] == "ABERTO"
     assert bronze_payload["tipoChamado"] == "CRITICO"
@@ -148,8 +154,121 @@ def test_etl_local_generates_and_processes_simulated_calls_in_one_run(
         / "LOGS-1.json"
     )
     gold_payload = json.loads(gold_call.read_text(encoding="utf-8"))
-    assert gold_payload["statusChamado"] == "ABERTO"
+    assert gold_payload["statusChamado"] == "FECHADO"
+    assert gold_payload["dtFim"] is not None
     assert gold_payload["reincidente"] is False
+
+
+def test_reference_cache_is_used_if_forced_mysql_refresh_fails(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    output = tmp_path / "referencia_chamados.csv"
+    pd.DataFrame([{
+        "token": "TKN",
+        "idServidor": 7,
+        "nomeServidor": "Servidor",
+        "idAeroporto": 1,
+        "nomeAeroporto": "Aeroporto",
+        "codigoAeroporto": "AAA",
+        "idEmpresa": 2,
+        "idServidorComponente": 101,
+        "nomeComponente": "CPU",
+        "nomeCodigo": "UsoCPU_Geral",
+        "unidadeMedida": "%",
+        "limiteAtencao": 70,
+        "limiteCritico": 90,
+    }]).to_csv(output, sep=";", index=False, encoding="utf-8")
+
+    def falha_mysql(_):
+        raise RuntimeError("MySQL indisponível.")
+
+    monkeypatch.setattr(etl_local, "exportar_referencia_chamados", falha_mysql)
+
+    assert etl_local.preparar_referencia_chamados(
+        output,
+        atualizar=True,
+    ) == 1
+    assert "reutilizando o cache com 1 componente(s)" in capsys.readouterr().out
+
+
+def test_reference_is_fetched_when_cache_does_not_exist(
+    tmp_path,
+    monkeypatch,
+):
+    output = tmp_path / "referencia_chamados.csv"
+    chamadas = []
+
+    def buscar_no_mysql(caminho):
+        chamadas.append(caminho)
+        pd.DataFrame([{
+            "token": "TKN",
+            "idServidor": 7,
+            "nomeServidor": "Servidor",
+            "idAeroporto": 1,
+            "nomeAeroporto": "Aeroporto",
+            "codigoAeroporto": "AAA",
+            "idEmpresa": 2,
+            "idServidorComponente": 101,
+            "nomeComponente": "CPU",
+            "nomeCodigo": "UsoCPU_Geral",
+            "unidadeMedida": "%",
+            "limiteAtencao": 70,
+            "limiteCritico": 90,
+        }]).to_csv(caminho, sep=";", index=False, encoding="utf-8")
+        return 1
+
+    monkeypatch.setattr(
+        etl_local,
+        "exportar_referencia_chamados",
+        buscar_no_mysql,
+    )
+
+    assert etl_local.preparar_referencia_chamados(output) == 1
+    assert chamadas == [output]
+
+
+def test_refresh_option_updates_reference_without_silver_records(
+    tmp_path,
+    monkeypatch,
+):
+    silver_root = tmp_path / "silver"
+    silver_root.mkdir()
+    reference_path = tmp_path / "referencia.csv"
+    calls = []
+
+    monkeypatch.setenv("CSV_REFERENCIA_CHAMADOS", str(reference_path))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "etl_local.py",
+            "--etapa",
+            "silver-gold",
+            "--silver",
+            str(silver_root),
+            "--gold",
+            str(tmp_path / "gold"),
+            "--atualizar-referencia",
+        ],
+    )
+    monkeypatch.setattr(
+        etl_local,
+        "executar_silver_para_gold",
+        lambda *_: 0,
+    )
+    monkeypatch.setattr(
+        etl_local,
+        "preparar_referencia_chamados",
+        lambda caminho, atualizar=False: calls.append(
+            (caminho, atualizar)
+        ),
+    )
+
+    etl_local.main()
+
+    assert calls == [(reference_path, True)]
 
 
 def test_mysql_reference_export_matches_simulator_csv_contract(
